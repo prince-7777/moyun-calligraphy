@@ -7,7 +7,7 @@
  *   => Instant repeat rendering & zero wasted bandwidth.
  */
 
-const SHELL_CACHE = "moyun-shell-v7";
+const SHELL_CACHE = "moyun-shell-v8";
 const SHARD_CACHE = "moyun-shards-v1";
 const GLYPH_CACHE = "moyun-glyphs-v2";
 const MAX_GLYPH_ENTRIES = 600;

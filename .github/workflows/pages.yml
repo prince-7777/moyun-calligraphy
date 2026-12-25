@@ -81,14 +81,15 @@ jobs:
       - name: Stamp cache-busting build version for instant normal-refresh updates
         run: |
           python3 - <<'PY'
-          import os, pathlib, re
+          import os, pathlib
           ver = os.environ.get("GITHUB_SHA", "dev")[:7]
           idx = pathlib.Path("index.html")
           html = idx.read_text(encoding="utf-8")
           for asset in ("./css/app.css", "./js/engine.js", "./js/store.js", "./js/app.js"):
               html = html.replace(f'"{asset}"', f'"{asset}?v={ver}"')
+          html = html.replace('>v2.1<', f'>v2.1 · {ver}<')
           idx.write_text(html, encoding="utf-8")
-          print(f"Stamped index.html assets with ?v={ver}")
+          print(f"Stamped index.html assets & badge with {ver}")
           PY
 
       - name: Setup Pages

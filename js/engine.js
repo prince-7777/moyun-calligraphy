@@ -42,6 +42,7 @@ window.MoYunEngine = (() => {
     masterMap: {},
     t2s: {},
     s2t: {},
+    variants: {},
     homographs: {},
     masterworks: [],
     masterworksLoaded: false,
@@ -99,6 +100,7 @@ window.MoYunEngine = (() => {
     state.masterMap = Object.fromEntries(state.masters.map((m) => [m.id, m]));
     state.t2s = s2t.t2s || {};
     state.s2t = s2t.s2t || {};
+    state.variants = s2t.variants || {};
     state.homographs = homographs || {};
     state.coreReady = true;
     return state;
@@ -201,9 +203,17 @@ window.MoYunEngine = (() => {
 
   function lookupKeys(ch) {
     const out = [];
-    for (const k of [ch, toSimp(ch), toTrad(ch)]) {
+    const push = (k) => {
       if (k && !out.includes(k)) out.push(k);
-    }
+    };
+    const simp = toSimp(ch);
+    const trad = toTrad(ch);
+    push(ch);
+    push(simp);
+    push(trad);
+    for (const v of state.variants[ch] || []) push(v);
+    for (const v of state.variants[simp] || []) push(v);
+    for (const v of state.variants[trad] || []) push(v);
     return out;
   }
 
@@ -335,8 +345,65 @@ window.MoYunEngine = (() => {
     if (v.primary.length) return v.primary[occurrenceIdx % v.primary.length].id;
     if (v.lineage.length) return v.lineage[occurrenceIdx % v.lineage.length].id;
     if (v.others.length) return v.others[occurrenceIdx % v.others.length].id;
+    // Script-matched open-source calligraphy WebFont fallback before raw system font
+    const script = v.primaryMaster?.script || "";
+    const prefOrder =
+      script === "草书"
+        ? ["wf:liujian_cao", "wf:longcang"]
+        : script === "篆书"
+        ? ["wf:jfzsk_seal", "wf:lxgw_seal"]
+        : ["wf:dongpo_xingkai", "wf:mashanzheng", "wf:zhimang_xing"];
+    for (const pid of prefOrder) {
+      const hit = v.webfonts.find((w) => w.masterId === pid);
+      if (hit) return hit.id;
+    }
     if (v.webfonts.length) return v.webfonts[0].id;
     return v.system[0]?.id || `sys:kai|${ch}`;
+  }
+
+  function computeWorkCoverage(work, slots) {
+    const primaryId = work?.masterId || "ds:0";
+    const primary = getMasterById(primaryId);
+    const lineageSet = new Set(primary?.lineage || []);
+    let primaryCount = 0;
+    let lineageCount = 0;
+    let otherAuthCount = 0;
+    let webfontCount = 0;
+    let customCount = 0;
+    let fallbackCount = 0;
+
+    for (const s of slots) {
+      const gid = s.gid || "";
+      if (gid.startsWith("custom:")) {
+        customCount++;
+      } else if (gid.startsWith("sys:")) {
+        fallbackCount++;
+      } else if (gid.startsWith("wf:")) {
+        const mid = gid.split("|")[0];
+        if (mid === primaryId) primaryCount++;
+        else webfontCount++;
+      } else if (gid.startsWith("ds:")) {
+        const mid = "ds:" + gid.slice(3).split("|")[0];
+        if (mid === primaryId) primaryCount++;
+        else if (lineageSet.has(mid)) lineageCount++;
+        else otherAuthCount++;
+      } else {
+        fallbackCount++;
+      }
+    }
+    const total = slots.length;
+    const pct = total ? Number(((primaryCount / total) * 100).toFixed(1)) : 100;
+    return {
+      total,
+      primaryName: primary?.name || "名家",
+      primaryCount,
+      lineageCount,
+      otherAuthCount,
+      webfontCount,
+      customCount,
+      fallbackCount,
+      pct,
+    };
   }
 
   function describeGlyph(gid) {
@@ -604,7 +671,10 @@ window.MoYunEngine = (() => {
       if (g > maxV) maxV = g;
     }
 
-    let darkBorder = 0, borderTotal = 0;
+    let darkBorder = 0, borderTotal = 0, darkAll = 0;
+    for (let i = 0; i < gray.length; i++) {
+      if (gray[i] < 128) darkAll++;
+    }
     for (let x = 0; x < w; x++) {
       if (gray[x] < 128) darkBorder++;
       if (gray[(h - 1) * w + x] < 128) darkBorder++;
@@ -615,7 +685,9 @@ window.MoYunEngine = (() => {
       if (gray[y * w + (w - 1)] < 128) darkBorder++;
       borderTotal += 2;
     }
-    if (darkBorder > borderTotal * 0.5) {
+    // Only invert true dark-background rubbings (both dark border AND majority dark body)
+    // so tightly-cropped black-on-white characters like 國/回 are never falsely inverted.
+    if (darkBorder > borderTotal * 0.65 && darkAll > w * h * 0.55) {
       for (let i = 0; i < gray.length; i++) gray[i] = 255 - gray[i];
       const oldMin = minV;
       minV = 255 - maxV;
@@ -915,7 +987,8 @@ window.MoYunEngine = (() => {
       let pos = 0;
       for (let i = 0; i < arr.length; i++) {
         const ch = arr[i];
-        if (/[，。、；：！？“”‘’（）《》【】—…,.!?;:()\[\]]/.test(ch)) continue;
+        // Keep only Han ideographs (including CJK Ext-A/B/C surrogate pairs); strip punctuation, ASCII digits, emojis
+        if (!/\p{Script=Han}/u.test(ch)) continue;
         pos++;
         const occ = charCounts[ch] || 0;
         charCounts[ch] = occ + 1;
@@ -1212,7 +1285,7 @@ window.MoYunEngine = (() => {
     return canvas;
   }
 
-  async function exportA4PdfBlob(plan, customStoreMap = {}, onProgress = null) {
+  async function exportA4PdfBlob(plan, customStoreMap = {}, onProgress = null, shouldCancel = null) {
     const encoder = new TextEncoder();
     const parts = [];
     const offsets = [0];
@@ -1244,8 +1317,14 @@ window.MoYunEngine = (() => {
     addObj(2, `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${n} >>`);
 
     for (let i = 0; i < n; i++) {
+      if (shouldCancel && shouldCancel()) throw new Error("CANCELLED");
       if (onProgress) onProgress(i + 1, n);
       const canvas = await renderA4PageCanvas(plan, i, 300, customStoreMap);
+      if (shouldCancel && shouldCancel()) {
+        canvas.width = 0;
+        canvas.height = 0;
+        throw new Error("CANCELLED");
+      }
       const cw = canvas.width, ch = canvas.height;
       const jpgBlob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
       canvas.width = 0; canvas.height = 0;
@@ -1293,6 +1372,7 @@ window.MoYunEngine = (() => {
     getMasterById,
     getAllVariantsForChar,
     pickDefaultGlyph,
+    computeWorkCoverage,
     describeGlyph,
     ensureWebFont,
     renderGlyphToCanvas,

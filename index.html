@@ -76,7 +76,7 @@
       <div class="sidebar-footer">
         <input type="file" id="importJsonInput" accept=".json" hidden />
         <div class="tip-box">
-          点击任意单字即可切字形；数据存在本地浏览器，点「分享/同步」可一键传给平板或社友。
+          点击任意单字切字形；作品保存在<strong>本机浏览器</strong>，换设备请点「分享/同步」或「导出」同步包。<span id="appVersionBadge" class="ver-badge">v2.1</span>
         </div>
       </div>
     </aside>
@@ -132,6 +132,8 @@
         </div>
         <button class="btn btn-primary btn-sm" id="btnDownloadMount">保存装裱效果图 PNG</button>
       </div>
+
+      <div id="coverageBar" class="coverage-bar hidden"></div>
 
       <div class="canvas-scroll">
         <div id="workStage" class="work-stage">
@@ -424,6 +426,7 @@
 
       <div class="export-actions">
         <button class="btn btn-primary btn-block" id="btnExportPdf">导出 300 DPI 高清 A4 PDF</button>
+        <button class="btn btn-ghost btn-block danger-text hidden" id="btnCancelPdf">取消 PDF 导出</button>
         <button class="btn btn-secondary btn-block" id="btnDownloadCurrentPng">下载当前页 300 DPI PNG</button>
       </div>
     </aside>
@@ -746,10 +749,12 @@
         <button class="icon-close" data-close="shareModal" aria-label="关闭">×</button>
       </div>
       <div class="modal-body-form">
-        <p class="muted-text" style="margin:0;">下方链接已打包当前作品文字与你挑好的名家字形，发到微信/QQ在平板点开即可直接导入临摹！</p>
+        <p class="muted-text" style="margin:0;">个人作品默认存在本机浏览器。短作品可复制下方链接发到微信/QQ在另一台设备打开（重复打开自动合并去重）；多篇或长诗建议直接导出同步包 JSON。</p>
+        <div id="shareLengthWarn" class="homograph-banner hidden" style="border-radius:8px;"></div>
         <div id="shareCustomWarn" class="homograph-banner hidden" style="border-radius:8px;"></div>
         <textarea id="shareUrlBox" rows="4" readonly style="font-family:Consolas,monospace; font-size:12px;"></textarea>
-        <button class="btn btn-primary btn-block" id="btnCopyShareUrl">复制同步链接</button>
+        <button class="btn btn-primary btn-block" id="btnCopyShareUrl">复制单篇同步链接</button>
+        <button class="btn btn-secondary btn-block" id="btnExportSingleWorkJson">导出本篇同步包 JSON（不截断 · 含自定义图）</button>
       </div>
       <div class="modal-footer">
         <button class="btn btn-ghost" data-close="shareModal">关闭</button>

@@ -1,5 +1,9 @@
 /**
- * MoYun Calligraphy Store v2 (Honest Error Reporting, Custom Glyph Packaging, Batch Couplet Parser)
+ * MoYun Calligraphy Store v3
+ * - Honest boolean storage writes (zero silent data loss on quota full)
+ * - Auto-updating built-in showcase across devices on normal refresh (never overwrites user works!)
+ * - Scheme A verifiable sync package with smart ID/content deduplication & custom glyph bundling
+ * - Smart batch multi-couplet parser
  */
 
 window.MoYunStore = (() => {
@@ -7,15 +11,19 @@ window.MoYunStore = (() => {
   const GITHUB_REPO = "moyun-calligraphy";
 
   const KEY_WORKS = "moyun_works_v1";
+  const KEY_BUILTIN_VER = "moyun_builtin_ver_v1";
   const KEY_PRINT = "moyun_print_v1";
   const KEY_CUSTOM = "moyun_custom_v1";
   const KEY_WISHES = "moyun_local_wishes_v1";
   const KEY_VOTES = "moyun_roadmap_votes_v1";
   const KEY_ISSUES_CACHE = "moyun_issues_cache_v1";
 
+  const BUILTIN_VERSION = 2;
+
   const DEFAULT_WORKS = [
     {
       id: "demo_c1",
+      isBuiltin: true,
       title: "赵孟頫行楷 · 天增岁月",
       format: "couplet",
       masterId: "ds:0",
@@ -27,6 +35,7 @@ window.MoYunStore = (() => {
     },
     {
       id: "demo_c2",
+      isBuiltin: true,
       title: "王羲之行书 · 爆竹迎春",
       format: "couplet",
       masterId: "ds:9",
@@ -38,6 +47,7 @@ window.MoYunStore = (() => {
     },
     {
       id: "demo_c3",
+      isBuiltin: true,
       title: "颜真卿唐楷 · 一帆风顺",
       format: "couplet",
       masterId: "ds:1",
@@ -49,6 +59,7 @@ window.MoYunStore = (() => {
     },
     {
       id: "demo_c4",
+      isBuiltin: true,
       title: "邓石如隶书 · 五湖四海",
       format: "couplet",
       masterId: "ds:16",
@@ -60,6 +71,7 @@ window.MoYunStore = (() => {
     },
     {
       id: "demo_c5",
+      isBuiltin: true,
       title: "草书体验 · 龙腾虎跃",
       format: "couplet",
       masterId: "wf:liujian_cao",
@@ -71,6 +83,7 @@ window.MoYunStore = (() => {
     },
     {
       id: "demo_c6",
+      isBuiltin: true,
       title: "中山王篆 · 三阳开泰",
       format: "couplet",
       masterId: "wf:jfzsk_seal",
@@ -81,6 +94,18 @@ window.MoYunStore = (() => {
       selections: {},
     },
   ];
+
+  // Legacy unmodified demo fingerprints (v1 devices with old 3 demos) so normal refresh seamlessly upgrades them
+  const LEGACY_UNMODIFIED_DEMO_TEXTS = new Set([
+    "天增岁月人增寿|春满乾坤福满门|万象更新",
+    "非淡泊无以明志|非宁静无以致远|宁静致远",
+    "爆竹声中辞旧岁|梅花香里报新春|辞旧迎新",
+    "一帆风顺年年好|万事如意步步高|吉星高照",
+    "五湖四海皆春色|万水千山尽得辉|万象更新",
+    "龙腾虎跃人间景|鸟语花香天地春|春意盎然",
+    "天泰地泰三阳泰|人和家和万事和|吉庆平安",
+    "天泰地泰三阳泰|人和家和万事和|吉祥如意",
+  ]);
 
   const DEFAULT_PRINT = {
     cell_mm: 92,
@@ -114,12 +139,44 @@ window.MoYunStore = (() => {
     }
   }
 
+  function isUnmodifiedBuiltinWork(w) {
+    if (!w || !String(w.id || "").startsWith("demo_")) return false;
+    if (w.isBuiltin === false) return false;
+    const selCount = Object.keys(w.selections || {}).length;
+    if (selCount > 0) return false;
+    const key = `${w.upper || ""}|${w.lower || ""}|${w.banner || ""}`;
+    return Boolean(w.isBuiltin) || LEGACY_UNMODIFIED_DEMO_TEXTS.has(key);
+  }
+
   function loadWorks() {
     const arr = safeParse(KEY_WORKS, null);
-    if (Array.isArray(arr) && arr.length > 0) return arr;
-    const init = JSON.parse(JSON.stringify(DEFAULT_WORKS));
-    safeWrite(KEY_WORKS, init);
-    return init;
+    const savedVer = Number(safeParse(KEY_BUILTIN_VER, 0)) || 0;
+
+    if (!Array.isArray(arr) || arr.length === 0) {
+      const init = JSON.parse(JSON.stringify(DEFAULT_WORKS));
+      safeWrite(KEY_WORKS, init);
+      safeWrite(KEY_BUILTIN_VER, BUILTIN_VERSION);
+      return init;
+    }
+
+    // Auto-refresh unmodified built-in showcase on normal refresh so PC / iPad / Phone stay aligned,
+    // while strictly preserving 100% of user-created or user-edited works!
+    if (savedVer < BUILTIN_VERSION) {
+      const userWorks = arr.filter((w) => !isUnmodifiedBuiltinWork(w));
+      const freshBuiltins = JSON.parse(JSON.stringify(DEFAULT_WORKS));
+      const merged = [...userWorks, ...freshBuiltins];
+      safeWrite(KEY_WORKS, merged);
+      safeWrite(KEY_BUILTIN_VER, BUILTIN_VERSION);
+      return merged;
+    }
+
+    return arr;
+  }
+
+  function markWorkUserOwned(work) {
+    if (work && work.isBuiltin) {
+      work.isBuiltin = false;
+    }
   }
 
   function saveWorks(works) {
@@ -142,14 +199,13 @@ window.MoYunStore = (() => {
     return safeParse(KEY_CUSTOM, {});
   }
 
-  /** Honest storage result: never silently claims saved when localStorage quota is exceeded */
   function saveCustomGlyph(char, dataUrl) {
     const map = loadCustomGlyphs();
     const id = `custom:${Date.now().toString(36)}`;
     const item = { id, char, label: "自定义传图", dataUrl, createdAt: Date.now() };
     map[id] = item;
     if (!safeWrite(KEY_CUSTOM, map)) {
-      return { ok: false, error: "浏览器本地存储空间已满，请先导出备份或清理旧缓存后重试" };
+      return { ok: false, error: "浏览器本地存储空间已满，请先导出备份或清理旧自定义图片后重试" };
     }
     return { ok: true, item };
   }
@@ -198,7 +254,42 @@ window.MoYunStore = (() => {
   }
 
   function saveCachedLiveIssues(issues) {
-    safeWrite(KEY_ISSUES_CACHE, { ts: Date.now(), issues });
+    return safeWrite(KEY_ISSUES_CACHE, { ts: Date.now(), issues });
+  }
+
+  // ==================== Content Fingerprint & Smart Merge Dedup ====================
+  function workContentKey(w) {
+    const body = w.format === "couplet"
+      ? `${w.upper || ""}|${w.lower || ""}|${w.banner || ""}`
+      : (Array.isArray(w.lines) ? w.lines.join("\n") : (w.text || ""));
+    return `${w.format || "couplet"}::${w.masterId || "ds:0"}::${body}`;
+  }
+
+  function mergeImportedWorks(existingWorks, incomingWorks) {
+    const result = [...existingWorks];
+    let added = 0;
+    let updated = 0;
+    let firstId = null;
+
+    for (const inc of incomingWorks) {
+      const clean = { ...inc, isBuiltin: false };
+      const idxById = clean.id ? result.findIndex((w) => w.id === clean.id) : -1;
+      const idxByContent = idxById < 0 ? result.findIndex((w) => workContentKey(w) === workContentKey(clean)) : -1;
+      const matchIdx = idxById >= 0 ? idxById : idxByContent;
+
+      if (matchIdx >= 0) {
+        const keepId = result[matchIdx].id;
+        result[matchIdx] = { ...result[matchIdx], ...clean, id: keepId, isBuiltin: false };
+        updated++;
+        if (!firstId) firstId = keepId;
+      } else {
+        const newId = clean.id || ("imp_" + Date.now().toString(36) + "_" + added);
+        result.unshift({ ...clean, id: newId });
+        added++;
+        if (!firstId) firstId = newId;
+      }
+    }
+    return { works: result, added, updated, firstId };
   }
 
   // ==================== Cross-Device Share URL & Custom Glyph Warning ====================
@@ -211,6 +302,7 @@ window.MoYunStore = (() => {
       else cleanSels[k] = v;
     }
     const compact = {
+      i: work.id || "",
       t: work.title || "",
       f: work.format || "couplet",
       m: work.masterId || "ds:0",
@@ -227,7 +319,8 @@ window.MoYunStore = (() => {
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     const base = window.location.href.split("#")[0];
-    return { url: `${base}#share=${b64}`, customCount };
+    const url = `${base}#share=${b64}`;
+    return { url, customCount, tooLong: url.length > 1800 };
   }
 
   function tryDecodeShareHash() {
@@ -241,7 +334,8 @@ window.MoYunStore = (() => {
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
       const compact = JSON.parse(new TextDecoder().decode(bytes));
       return {
-        id: "shared_" + Date.now().toString(36),
+        id: compact.i || ("shared_" + Date.now().toString(36)),
+        isBuiltin: false,
         title: compact.t || "导入分享作品",
         format: compact.f || "couplet",
         masterId: compact.m || "ds:0",
@@ -258,7 +352,7 @@ window.MoYunStore = (() => {
     }
   }
 
-  // ==================== Backup Export/Import (Packages Referenced Custom Glyphs) ====================
+  // ==================== Scheme A Sync Package Export/Import ====================
   function exportWorksBundle(works, customMap = null) {
     const referencedCustom = {};
     if (customMap) {
@@ -272,7 +366,7 @@ window.MoYunStore = (() => {
     }
     return JSON.stringify(
       {
-        version: 2,
+        version: 3,
         app: "MoYun Calligraphy",
         exportedAt: new Date().toISOString(),
         works,
@@ -285,13 +379,14 @@ window.MoYunStore = (() => {
 
   function parseImportedBundle(rawText) {
     if (rawText.length > 8 * 1024 * 1024) {
-      throw new Error("备份文件超过 8MB 上限，无法导入");
+      throw new Error("同步包文件超过 8MB 上限，无法导入");
     }
     const data = JSON.parse(rawText);
     const list = Array.isArray(data) ? data : Array.isArray(data.works) ? data.works : null;
     if (!list || !list.length) throw new Error("文件格式不正确，未找到作品列表");
     const works = list.slice(0, 100).map((w, i) => ({
-      id: "imp_" + Date.now().toString(36) + "_" + i,
+      id: typeof w.id === "string" && w.id ? w.id.slice(0, 64) : ("imp_" + Date.now().toString(36) + "_" + i),
+      isBuiltin: false,
       title: String(w.title || `导入作品 ${i + 1}`).slice(0, 40),
       format: w.format || (w.upper || w.lower ? "couplet" : "poem"),
       masterId: w.masterId || "ds:0",
@@ -332,6 +427,7 @@ window.MoYunStore = (() => {
       if (!upper && !lower) return;
       parsed.push({
         id: "batch_" + Date.now().toString(36) + "_" + idx,
+        isBuiltin: false,
         title: `第${idx + 1}副 · ${(upper || lower).slice(0, 4)}`,
         format: "couplet",
         masterId,
@@ -344,7 +440,6 @@ window.MoYunStore = (() => {
     };
 
     if (blocks.length === 1 && blocks[0].length > 3) {
-      // Single contiguous paste without blank lines: group by 上联/下联/横批 or pairs
       const lines = blocks[0];
       let cur = { u: "", l: "", b: "" };
       const flush = () => {
@@ -354,25 +449,13 @@ window.MoYunStore = (() => {
         }
       };
       for (const line of lines) {
-        if (/^上联[:：]/.test(line)) {
-          flush();
-          cur.u = line;
-        } else if (/^下联[:：]/.test(line)) {
-          cur.l = line;
-        } else if (/^横批[:：]/.test(line)) {
-          cur.b = line;
-          flush();
-        } else if (!cur.u) {
-          cur.u = line;
-        } else if (!cur.l) {
-          cur.l = line;
-        } else if (!cur.b && line.length <= 6) {
-          cur.b = line;
-          flush();
-        } else {
-          flush();
-          cur.u = line;
-        }
+        if (/^上联[:：]/.test(line)) { flush(); cur.u = line; }
+        else if (/^下联[:：]/.test(line)) { cur.l = line; }
+        else if (/^横批[:：]/.test(line)) { cur.b = line; flush(); }
+        else if (!cur.u) { cur.u = line; }
+        else if (!cur.l) { cur.l = line; }
+        else if (!cur.b && line.length <= 6) { cur.b = line; flush(); }
+        else { flush(); cur.u = line; }
       }
       flush();
     } else {
@@ -396,13 +479,16 @@ window.MoYunStore = (() => {
   return {
     GITHUB_OWNER,
     GITHUB_REPO,
+    BUILTIN_VERSION,
     loadWorks,
+    markWorkUserOwned,
     saveWorks,
     loadPrintSettings,
     savePrintSettings,
     loadCustomGlyphs,
     saveCustomGlyph,
     mergeCustomGlyphs,
+    mergeImportedWorks,
     loadLocalWishes,
     saveLocalWishes,
     loadVotedIds,

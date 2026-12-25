@@ -75,6 +75,41 @@ a { text-decoration: none; color: inherit; }
   line-height: 1.5;
 }
 
+/* Transparent work-level authentic coverage strip */
+.coverage-bar {
+  background: #faf6ee;
+  border-bottom: 1px solid var(--border);
+  padding: 5px 16px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.coverage-bar.has-fallback {
+  background: #fff9ec;
+  color: #7c4d05;
+}
+.coverage-pct {
+  font-weight: 700;
+  color: var(--green-text);
+}
+.coverage-bar.has-fallback .coverage-pct {
+  color: var(--warn-text);
+}
+.ver-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--paper-deep);
+  font-family: Consolas, monospace;
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
 /* Skeleton loading pulse for lazy glyphs */
 @keyframes ricePulse {
   0%, 100% { background-color: #fbf8f1; }

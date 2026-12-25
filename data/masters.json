@@ -420,8 +420,8 @@
     "sourceType": "webfont",
     "fontFamily": "JFZSKSealScript",
     "fontUrl": "https://cdn.jsdelivr.net/gh/jeffi369/JFZSKSealScript@main/fonts/JFZSKSealScript_V2.0.woff2",
-    "charCount": 2200,
-    "imgCount": 2200,
+    "charCount": 3549,
+    "imgCount": 3549,
     "preferTrad": true,
     "desc": "SIL OFL 1.1 开源战国中山王铜器铭文篆书，修长典雅、悬针垂露。",
     "lineage": ["ds:16", "ds:15"]
@@ -437,8 +437,8 @@
     "sourceType": "webfont",
     "fontFamily": "LXGWSeal",
     "fontUrl": "https://cdn.jsdelivr.net/gh/lxgw/LxgwSeal@main/TTF/LXGWSeal-Regular.ttf",
-    "charCount": 600,
-    "imgCount": 600,
+    "charCount": 512,
+    "imgCount": 512,
     "preferTrad": true,
     "desc": "SIL OFL 1.1 开源《说文》小篆精选字库，圆转匀净，适合节庆吉语与斋号篆书体验。",
     "lineage": ["wf:jfzsk_seal", "ds:16"]

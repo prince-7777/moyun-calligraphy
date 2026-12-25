@@ -72,6 +72,7 @@
     currentPage: 0,
     printTimer: null,
     printPreviewToken: 0,
+    pdfCancelRequested: false,
     // Wishlist
     githubIssues: [],
     issuesSnapshotUpdatedAt: null,
@@ -80,12 +81,36 @@
     wishFilter: "all",
   };
 
-  function showToast(msg) {
+  function showToast(msg, durationMs = 2900) {
     const el = $("toast");
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.add("hidden"), 2900);
+    showToast._t = setTimeout(() => el.classList.add("hidden"), durationMs);
+  }
+
+  function persistWorks() {
+    const ok = S.saveWorks(app.works);
+    if (!ok) {
+      showToast("⚠️ 浏览器本地存储空间已满，本次作品修改未能持久保存！请先点「导出」备份并删除多余自定义图片", 5200);
+    }
+    return ok;
+  }
+
+  function persistPrintSettings() {
+    const ok = S.savePrintSettings(app.printSettings);
+    if (!ok) {
+      showToast("⚠️ 浏览器本地存储空间已满，打印设置未能持久保存", 4200);
+    }
+    return ok;
+  }
+
+  function persistLocalWishes(list) {
+    const ok = S.saveLocalWishes(list);
+    if (!ok) {
+      showToast("⚠️ 浏览器本地存储空间已满，本地心愿未能持久保存", 4200);
+    }
+    return ok;
   }
 
   function escapeHtml(s) {
@@ -335,6 +360,7 @@
     if (!w) {
       $("currentWorkTitle").textContent = "暂无作品";
       $("currentWorkMasterTag").textContent = "—";
+      $("coverageBar").classList.add("hidden");
       stage.innerHTML = `<div class="empty-state">点击「+ 新建」开始五体集字，或去「碑帖名作」挑一篇经典作品导入！</div>`;
       return;
     }
@@ -353,6 +379,25 @@
     if (getActiveWork()?.id !== w.id) return;
 
     const slots = E.extractWorkSlots(w, getCustomList());
+    const covBar = $("coverageBar");
+    if (slots.length > 0) {
+      const cov = E.computeWorkCoverage(w, slots);
+      const parts = [`共 ${cov.total} 字`, `${cov.primaryName}原迹/主字库 ${cov.primaryCount} 字`];
+      if (cov.lineageCount > 0) parts.push(`同脉补字 ${cov.lineageCount} 字`);
+      if (cov.otherAuthCount > 0) parts.push(`他家真迹 ${cov.otherAuthCount} 字`);
+      if (cov.webfontCount > 0) parts.push(`开源字库补字 ${cov.webfontCount} 字`);
+      if (cov.customCount > 0) parts.push(`自定义图 ${cov.customCount} 字`);
+      if (cov.fallbackCount > 0) parts.push(`系统兜底 ${cov.fallbackCount} 字`);
+      const hasMixed = cov.primaryCount < cov.total;
+      covBar.className = "coverage-bar" + (hasMixed ? " has-fallback" : "");
+      covBar.innerHTML = `
+        <span>${escapeHtml(parts.join(" · "))}</span>
+        <span class="coverage-pct">主书体占比 ${cov.pct}%${hasMixed ? "（点任意单字可自选替换）" : ""}</span>
+      `;
+      covBar.classList.remove("hidden");
+    } else {
+      covBar.classList.add("hidden");
+    }
     stage.innerHTML = "";
 
     if (app.editorLayout === "mount") {
@@ -589,12 +634,19 @@
       rawGroups.forEach((g) => {
         for (let k = 0; k < g.length; k += MAX_PER_COL) groups.push(g.slice(k, k + MAX_PER_COL));
       });
-      const chSize = groups.length > 14 ? 64 : 86;
-      const colGap = groups.length > 14 ? 14 : 20;
       const maxRows = Math.max(...groups.map((g) => g.length), 6);
       const colCount = groups.length + (signText || sealText ? 1 : 0);
+      let chSize = groups.length > 14 ? 64 : 86;
+      let colGap = groups.length > 14 ? 14 : 20;
+      // Dynamically fit ultra-long scrolls (>38 cols) cleanly inside 3200px max width with zero clipping!
+      const maxPaperW = 3120;
+      if (colCount * (chSize + colGap) + 90 > maxPaperW) {
+        const slotW = Math.max(24, Math.floor((maxPaperW - 90) / Math.max(1, colCount)));
+        colGap = Math.max(4, Math.floor(slotW * 0.16));
+        chSize = Math.max(20, slotW - colGap);
+      }
       const innerW = colCount * (chSize + colGap) + 90;
-      const innerH = maxRows * (chSize + 8) + 120;
+      const innerH = Math.min(3120, maxRows * (chSize + 8) + 120);
 
       canvas.width = Math.min(3200, Math.max(520, innerW + 80));
       canvas.height = Math.min(3200, Math.max(640, innerH + 80));
@@ -755,13 +807,13 @@
       };
       app.works.unshift(cloned);
       app.activeWorkId = cloned.id;
-      S.saveWorks(app.works);
+      const savedOk = persistWorks();
       if (Array.isArray(app.printSettings.selected_work_ids)) {
         app.printSettings.selected_work_ids.unshift(cloned.id);
-        S.savePrintSettings(app.printSettings);
+        persistPrintSettings();
       }
       switchTab("editor");
-      showToast(`已导入《${mw.title}》到我的作品，可自由换字或打印 A4`);
+      if (savedOk) showToast(`已导入《${mw.title}》到我的作品，可自由换字或打印 A4`);
     });
     return card;
   }
@@ -1162,7 +1214,7 @@
       `;
       lbl.querySelector("input").addEventListener("change", () => {
         app.printSettings.selected_work_ids = [...checklist.querySelectorAll("input:checked")].map((x) => x.value);
-        S.savePrintSettings(app.printSettings);
+        persistPrintSettings();
         schedulePrintRefresh();
       });
       checklist.appendChild(lbl);
@@ -1170,7 +1222,7 @@
   }
 
   function schedulePrintRefresh() {
-    S.savePrintSettings(app.printSettings);
+    persistPrintSettings();
     clearTimeout(app.printTimer);
     app.printTimer = setTimeout(() => refreshPrintPlan(), 130);
   }
@@ -1261,24 +1313,39 @@
       showToast("请先勾选要打印的作品");
       return;
     }
+    if (isWeChatOrMobile() && plan.total_pages > 20) {
+      const ok = confirm(`当前共 ${plan.total_pages} 页 300 DPI 高清 A4，手机内存紧张时耗时较长（建议每次勾选 ≤20 页分批导出）。确定继续导出吗？`);
+      if (!ok) return;
+    }
     if (/MicroMessenger/i.test(navigator.userAgent || "")) {
       showToast("微信内置浏览器可能限制直接下 PDF，建议点右上角 ··· 选择「在浏览器打开」");
     }
     const btn = $("btnExportPdf");
+    const cancelBtn = $("btnCancelPdf");
     const orig = btn.textContent;
+    app.pdfCancelRequested = false;
     btn.disabled = true;
+    cancelBtn.classList.remove("hidden");
     try {
-      const blob = await E.exportA4PdfBlob(plan, app.customMap, (cur, tot) => {
-        btn.textContent = `正在渲染第 ${cur} / ${tot} 页 (300 DPI)…`;
-      });
+      const blob = await E.exportA4PdfBlob(
+        plan,
+        app.customMap,
+        (cur, tot) => {
+          btn.textContent = `正在渲染第 ${cur} / ${tot} 页 (300 DPI)…`;
+        },
+        () => app.pdfCancelRequested
+      );
       const cm = (plan.settings.cell_mm / 10).toFixed(1);
       triggerDownload(blob, `墨韵集字_A4字帖_${cm}cm_${plan.total_pages}页.pdf`);
       showToast(`已生成 ${plan.total_pages} 页 300 DPI 高清 A4 PDF！`);
     } catch (e) {
-      showToast("PDF 生成失败：" + e.message);
+      if (e.message === "CANCELLED") showToast("已取消 PDF 导出");
+      else showToast("PDF 生成失败：" + e.message);
     } finally {
       btn.disabled = false;
       btn.textContent = orig;
+      cancelBtn.classList.add("hidden");
+      app.pdfCancelRequested = false;
     }
   }
 
@@ -1465,7 +1532,7 @@
         `;
         card.querySelector("button").addEventListener("click", () => {
           locals.splice(idx, 1);
-          S.saveLocalWishes(locals);
+          persistLocalWishes(locals);
           renderWishlistView();
         });
         localList.appendChild(card);
@@ -1556,12 +1623,12 @@
           ...created.map((c) => c.id),
           ...app.printSettings.selected_work_ids,
         ];
-        S.savePrintSettings(app.printSettings);
+        persistPrintSettings();
       }
-      S.saveWorks(app.works);
+      const savedOk = persistWorks();
       closeModal("workModal");
       switchTab("editor");
-      showToast(`已一次性批量生成 ${created.length} 副「${m.name}」对联！`);
+      if (savedOk) showToast(`已一次性批量生成 ${created.length} 副「${m.name}」对联！`);
       return;
     }
 
@@ -1596,6 +1663,7 @@
           w.lower !== lower ||
           w.banner !== banner ||
           (w.lines || []).join("\n") !== lines.join("\n");
+        S.markWorkUserOwned(w);
         w.title = title;
         w.format = fmt;
         w.masterId = masterId;
@@ -1608,6 +1676,7 @@
     } else {
       const nw = {
         id: "w_" + Date.now().toString(36),
+        isBuiltin: false,
         title,
         format: fmt,
         masterId,
@@ -1624,14 +1693,14 @@
       app.practiceIndex = 0;
       if (Array.isArray(app.printSettings.selected_work_ids)) {
         app.printSettings.selected_work_ids.unshift(nw.id);
-        S.savePrintSettings(app.printSettings);
+        persistPrintSettings();
       }
     }
 
-    S.saveWorks(app.works);
+    const savedOk = persistWorks();
     closeModal("workModal");
     switchTab("editor");
-    showToast("已生成集字作品！");
+    if (savedOk) showToast("已生成集字作品！");
   }
 
   // ==================== MODAL: 单字字形切换（按需加载分桶 + 一简对多繁提醒） ====================
@@ -1727,7 +1796,13 @@
     }
 
     if (app.works.some((x) => x.id === w.id)) {
-      S.saveWorks(app.works);
+      S.markWorkUserOwned(w);
+      const savedOk = persistWorks();
+      closeModal("pickerModal");
+      if (app.activeTab === "editor") renderWorkStage();
+      else if (app.activeTab === "practice") renderPracticeView();
+      if (savedOk) showToast(`已切换「${app.pickerChar}」字字形`);
+      return;
     }
     closeModal("pickerModal");
     if (app.activeTab === "editor") renderWorkStage();
@@ -1782,13 +1857,14 @@
         <div class="mp-sub">${escapeHtml(m.work)}</div>
       `;
       card.addEventListener("click", () => {
+        S.markWorkUserOwned(w);
         w.masterId = m.id;
         w.selections = {};
-        S.saveWorks(app.works);
+        const savedOk = persistWorks();
         closeModal("switchMasterModal");
         renderWorkList();
         renderWorkStage();
-        showToast(`整篇已切换为：${m.label}`);
+        if (savedOk) showToast(`整篇已切换为：${m.label}`);
       });
       grid.appendChild(card);
     });
@@ -1800,20 +1876,27 @@
     if (!w || !confirm(`确定删除「${w.title}」吗？`)) return;
     app.works = app.works.filter((x) => x.id !== w.id);
     app.activeWorkId = app.works[0]?.id || null;
-    S.saveWorks(app.works);
+    const savedOk = persistWorks();
     renderWorkList();
     renderWorkStage();
-    showToast("已删除作品");
+    if (savedOk) showToast("已删除作品");
   }
 
   function openShareModal() {
     const w = getActiveWork();
     if (!w) return;
-    const { url, customCount } = S.encodeShareWork(w);
+    const { url, customCount, tooLong } = S.encodeShareWork(w);
     $("shareUrlBox").value = url;
+    const lenWarn = $("shareLengthWarn");
+    if (tooLong) {
+      lenWarn.textContent = `⚠️ 当前同步链接共 ${url.length} 字符，部分手机微信/QQ可能截断超长网址，建议直接点下方「导出本篇同步包 JSON」发给微信文件传输助手。`;
+      lenWarn.classList.remove("hidden");
+    } else {
+      lenWarn.classList.add("hidden");
+    }
     const warn = $("shareCustomWarn");
     if (customCount > 0) {
-      warn.textContent = `提示：当前作品含 ${customCount} 个本地上传的自定义单字，同步链接不含自定义图片，目标设备会自动按名家字形补位；如需完整备份迁移请用「导出备份 JSON」。`;
+      warn.textContent = `提示：当前作品含 ${customCount} 个本地上传的自定义单字，同步链接不含自定义图片，目标设备会自动按名家字形补位；如需完整迁移请点下方「导出本篇同步包 JSON」。`;
       warn.classList.remove("hidden");
     } else {
       warn.classList.add("hidden");
@@ -1825,9 +1908,20 @@
     const json = S.exportWorksBundle(app.works, app.customMap);
     triggerDownload(
       new Blob([json], { type: "application/json" }),
-      `墨韵集字备份_${new Date().toISOString().slice(0, 10)}.json`
+      `墨韵集字同步包_${new Date().toISOString().slice(0, 10)}.json`
     );
-    showToast("已导出作品配置与自定义单字 JSON");
+    showToast("已导出全量作品与自定义单字同步包 JSON");
+  }
+
+  function exportSingleWorkJson() {
+    const w = getActiveWork();
+    if (!w) return;
+    const json = S.exportWorksBundle([w], app.customMap);
+    triggerDownload(
+      new Blob([json], { type: "application/json" }),
+      `${(w.title || "墨韵作品").replace(/[\\/:*?"<>|]/g, "_")}_同步包.json`
+    );
+    showToast("已导出本篇作品同步包 JSON（含自定义单字）");
   }
 
   function setEditorLayout(layout) {
@@ -1838,7 +1932,7 @@
 
   function syncWeight(val) {
     app.printSettings.ink_weight = val;
-    S.savePrintSettings(app.printSettings);
+    persistPrintSettings();
     $("editorWeightSelect").value = val;
     $("practiceWeightSelect").value = val;
     $("printWeightSelect").value = val;
@@ -1912,8 +2006,9 @@
       $("mountSignInput").value = val;
       $("sheetMountSign").value = val;
       if (w) {
+        S.markWorkUserOwned(w);
         w.signature = val;
-        S.saveWorks(app.works);
+        persistWorks();
         clearTimeout(app._mountTimer);
         app._mountTimer = setTimeout(() => {
           if (app.editorLayout === "mount") renderWorkStage();
@@ -2015,6 +2110,7 @@
         showToast("已复制链接");
       }
     });
+    $("btnExportSingleWorkJson").addEventListener("click", exportSingleWorkJson);
     $("btnExportJsonTop").addEventListener("click", exportAllWorksJson);
     $("btnImportJsonTop").addEventListener("click", () => $("importJsonInput").click());
     $("importJsonInput").addEventListener("change", (e) => {
@@ -2024,17 +2120,23 @@
       reader.onload = () => {
         try {
           const { works: imported, customGlyphs } = S.parseImportedBundle(reader.result);
-          const merged = S.mergeCustomGlyphs(customGlyphs);
+          const mergedCustom = S.mergeCustomGlyphs(customGlyphs);
           app.customMap = S.loadCustomGlyphs();
-          app.works = [...imported, ...app.works];
-          app.activeWorkId = imported[0].id;
+          const res = S.mergeImportedWorks(app.works, imported);
+          app.works = res.works;
+          app.activeWorkId = res.firstId || app.works[0]?.id || null;
           app.printSettings.selected_work_ids = app.works.map((w) => w.id);
-          S.saveWorks(app.works);
-          S.savePrintSettings(app.printSettings);
+          const savedOk = persistWorks();
+          persistPrintSettings();
           renderWorkList();
           renderWorkStage();
-          const extra = merged.count > 0 ? `（含 ${merged.count} 个自定义单字）` : "";
-          showToast(`成功导入 ${imported.length} 篇作品${extra}！`);
+          if (savedOk) {
+            const parts = [];
+            if (res.added > 0) parts.push(`新增 ${res.added} 篇`);
+            if (res.updated > 0) parts.push(`合并更新 ${res.updated} 篇`);
+            const extra = mergedCustom.count > 0 ? `（含 ${mergedCustom.count} 个自定义单字）` : "";
+            showToast(`同步导入成功：${parts.join("、")}${extra}！`);
+          }
         } catch (err) {
           showToast("导入失败：" + err.message);
         }
@@ -2296,6 +2398,10 @@
     $("btnPrevPage").addEventListener("click", () => { if (app.currentPage > 0) { app.currentPage--; refreshPrintPlan(); } });
     $("btnNextPage").addEventListener("click", () => { if (app.printPlan && app.currentPage < app.printPlan.total_pages - 1) { app.currentPage++; refreshPrintPlan(); } });
     $("btnExportPdf").addEventListener("click", handleExportPdf);
+    $("btnCancelPdf").addEventListener("click", () => {
+      app.pdfCancelRequested = true;
+      showToast("正在停止导出…");
+    });
     $("btnDownloadCurrentPng").addEventListener("click", handleDownloadCurrentPng);
 
     // Wishlist events
@@ -2330,13 +2436,13 @@
       if (!title) { showToast("请先填写心愿标题"); return; }
       const list = S.loadLocalWishes();
       list.unshift({ category: cat, title, desc, createdAt: Date.now() });
-      S.saveLocalWishes(list);
+      const savedOk = persistLocalWishes(list);
       const copyTxt = `【墨韵集字·社团心愿】\n分类：${cat}\n心愿：${title}${desc ? `\n说明：${desc}` : ""}`;
       try { await navigator.clipboard.writeText(copyTxt); } catch (_) {}
       $("wishTitle").value = "";
       $("wishDesc").value = "";
       renderWishlistView();
-      showToast("已存本地并复制接龙文本，可直接粘贴发社团群！");
+      if (savedOk) showToast("已存本地并复制接龙文本，可直接粘贴发社团群！");
     });
     $("btnCopyAllLocalWishes").addEventListener("click", async () => {
       const list = S.loadLocalWishes();
@@ -2383,12 +2489,13 @@
 
       const shared = S.tryDecodeShareHash();
       if (shared) {
-        app.works.unshift(shared);
-        app.activeWorkId = shared.id;
-        app.practiceWork = shared;
-        S.saveWorks(app.works);
+        const res = S.mergeImportedWorks(app.works, [shared]);
+        app.works = res.works;
+        app.activeWorkId = res.firstId || shared.id;
+        app.practiceWork = app.works.find((x) => x.id === app.activeWorkId) || shared;
+        persistWorks();
         history.replaceState(null, "", window.location.pathname + window.location.search);
-        showToast(`已导入分享作品「${shared.title}」！`);
+        showToast(res.updated > 0 ? `已合并更新分享作品「${shared.title}」！` : `已导入分享作品「${shared.title}」！`);
       } else {
         app.activeWorkId = app.works[0]?.id || null;
         app.practiceWork = app.works[0] || null;
