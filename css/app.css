@@ -46,25 +46,55 @@ body {
 button, select, input, textarea { touch-action: manipulation; font-family: inherit; }
 a { text-decoration: none; color: inherit; }
 
-/* ==================== Boot Overlay ==================== */
-.boot-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 300;
-  background: var(--paper);
+/* ==================== Non-Blocking Boot Error Banner ==================== */
+.boot-error-banner {
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border-bottom: 1px solid #ecd39c;
+  padding: 8px 16px;
   display: flex;
   align-items: center;
-  justify-content: center;
-}
-.boot-card {
-  text-align: center;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
+  justify-content: space-between;
   gap: 10px;
+  font-size: 13px;
+  flex-shrink: 0;
 }
-.boot-card h3 { margin: 4px 0 0; font-size: 16px; }
-.boot-card p { margin: 0; color: var(--ink-muted); font-size: 13px; }
+
+/* Mobile-only 1-line editor bar (hidden on desktop/tablet) */
+.mobile-editor-bar {
+  display: none;
+}
+
+/* Homograph warning banner */
+.homograph-banner {
+  background: #fff8e6;
+  color: #7c4d05;
+  border-bottom: 1px solid #f0d799;
+  padding: 9px 16px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Skeleton loading pulse for lazy glyphs */
+@keyframes ricePulse {
+  0%, 100% { background-color: #fbf8f1; }
+  50% { background-color: #efe9dc; }
+}
+.glyph-img-box.is-loading,
+.compare-card-img.is-loading,
+.practice-card-box.is-loading {
+  animation: ricePulse 1.2s ease-in-out infinite;
+}
+.glyph-img-box.is-loading img,
+.compare-card-img.is-loading img,
+.practice-card-box.is-loading img {
+  opacity: 0;
+}
+.glyph-img-box img,
+.compare-card-img img,
+.practice-card-box img {
+  transition: opacity 0.16s ease;
+}
 
 /* ==================== Topbar ==================== */
 .topbar {
@@ -134,6 +164,7 @@ a { text-decoration: none; color: inherit; }
   white-space: nowrap;
   flex-shrink: 0;
 }
+.tab-btn .tab-ic { display: none; }
 .tab-btn .t-mini { display: none; }
 .tab-btn:hover { color: var(--ink); }
 .tab-btn.active {
@@ -312,7 +343,7 @@ code {
 
 /* ==================== TAB 1: Editor ==================== */
 .sidebar {
-  width: 274px;
+  width: 294px;
   flex-shrink: 0;
   background: var(--surface);
   border-right: 1px solid var(--border);
@@ -320,14 +351,16 @@ code {
   flex-direction: column;
 }
 .sidebar-header {
-  padding: 12px 14px;
+  padding: 12px 12px;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
 }
-.sidebar-header h2 { margin: 0; font-size: 14px; display: flex; align-items: center; gap: 6px; }
-.sidebar-head-actions { display: flex; align-items: center; gap: 4px; }
+.sidebar-header h2 { margin: 0; font-size: 14px; display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.sidebar-head-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+.sidebar-head-actions .btn-sm { padding: 5px 8px; }
 .work-list {
   flex: 1;
   overflow-y: auto;
@@ -1022,16 +1055,53 @@ code {
 .step-label-row { display: flex; align-items: center; justify-content: space-between; }
 
 .format-radio-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.format-radio-row.format-3 { grid-template-columns: repeat(3, 1fr); }
 .format-pill {
   border: 1.5px solid var(--border);
   background: var(--paper);
   border-radius: 9px;
-  padding: 10px;
+  padding: 10px 6px;
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
 }
 .format-pill.active { border-color: var(--seal); background: var(--seal-soft); color: var(--seal); }
+
+/* ==================== Mobile Bottom Sheet ==================== */
+.modal-sheet {
+  align-items: flex-end;
+  justify-content: center;
+}
+.sheet-card {
+  width: 100%;
+  max-width: 560px;
+  max-height: 82dvh;
+  border-radius: 16px 16px 0 0;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.sheet-handle {
+  width: 38px;
+  height: 4px;
+  border-radius: 99px;
+  background: var(--border-strong);
+  margin: 8px auto 2px;
+  flex-shrink: 0;
+}
+.sheet-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.segmented-full {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+}
+.sheet-btn-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
 
 .master-picker-grid {
   display: grid;
@@ -1132,15 +1202,13 @@ code {
   text-align: center;
 }
 
-/* ==================== Responsive: Tablet & Mobile ==================== */
+/* ==================== Responsive: Tablet Portrait (769px - 1024px) ==================== */
 @media (max-width: 1024px) {
   .topbar { padding: 8px 12px; flex-wrap: wrap; row-gap: 7px; }
   .brand .subtitle { display: none; }
-  .seal { width: 32px; height: 32px; font-size: 12px; }
+  .seal { width: 32px; height: 32px; font-size: 16px; }
   #btnGithubLink { display: none; }
 
-  /* Key Fix: Make Editor view a single smooth scrollable page on tablet & mobile
-     instead of trapping content inside a tiny nested box below toolbars */
   #viewEditor {
     flex-direction: column;
     overflow-y: auto;
@@ -1179,43 +1247,129 @@ code {
   .wishlist-layout { grid-template-columns: 1fr; }
 }
 
-@media (max-width: 720px) {
+/* ==================== Responsive: Mobile Phone (<= 768px) — Spacious App Layout ==================== */
+@media (max-width: 768px) {
+  .topbar {
+    min-height: 48px;
+    padding: 6px 12px;
+    flex-wrap: nowrap;
+  }
+  .brand h1 { font-size: 15px; }
+  .seal { width: 30px; height: 30px; font-size: 15px; border-radius: 6px; }
+
+  /* Native App-style Fixed Bottom Tab Bar */
   .mode-tabs {
-    order: 3;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 90;
     width: 100%;
+    border-radius: 0;
+    border: none;
+    border-top: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.96);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));
     overflow: visible;
-    padding: 3px;
+    padding: 4px 4px calc(5px + env(safe-area-inset-bottom, 0px));
     gap: 2px;
+    box-shadow: 0 -2px 12px rgba(28, 25, 23, 0.07);
   }
   .tab-btn {
-    padding: 6px 2px;
-    font-size: 11.5px;
-    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 4px 2px;
+    border-radius: 7px;
+    line-height: 1.1;
   }
-  .mount-controls {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 7px;
-  }
-  .mount-controls .inline-field:first-child { grid-column: 1 / -1; }
-  .mount-controls .inline-field { display: flex; }
-  .mount-controls .inline-field select,
-  .mount-controls .inline-field input { flex: 1; min-width: 0; width: auto; }
-  #btnDownloadMount { width: 100%; }
-
-  .practice-triple-wrap { flex-direction: column; }
-  .practice-triple-item { width: min(64vw, 240px); }
-  .practice-strip-pills { justify-content: flex-start; }
-  .dock-step-btn { min-width: 76px; padding: 8px 10px; font-size: 13px; }
-  .format-radio-row { grid-template-columns: 1fr; }
-  .page-container { padding: 14px 12px 36px; }
-  .form-field input, .form-field textarea, .search-box-lg input { font-size: 16px; }
-}
-
-@media (max-width: 560px) {
+  .tab-btn .tab-ic { display: block; font-size: 16px; line-height: 1.15; }
   .tab-btn .t-full { display: none; }
-  .tab-btn .t-mini { display: inline; }
-  .tab-btn { font-size: 12.5px; padding: 6px 2px; }
+  .tab-btn .t-mini { display: block; font-size: 10.5px; font-weight: 600; }
+  .tab-btn.active { background: var(--seal-soft); color: var(--seal); box-shadow: none; }
+
+  /* Give every view clean clearance above fixed bottom tab bar */
+  .view {
+    padding-bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* Editor Phone Mode: Hide heavy desktop sidebars/toolbars -> 1 slim bar + Bottom Sheet! */
+  .mobile-editor-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 25;
+    flex-shrink: 0;
+  }
+  .mobile-work-select {
+    flex: 1;
+    min-width: 0;
+    max-width: 100%;
+    font-weight: 600;
+    height: 34px;
+    text-overflow: ellipsis;
+  }
+  .mobile-editor-bar .btn-sm {
+    height: 34px;
+    padding: 0 8px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+  #viewEditor .sidebar,
+  #viewEditor .workspace-toolbar,
+  #viewEditor #mountToolbar {
+    display: none !important;
+  }
+  .canvas-scroll {
+    padding: 12px 10px 28px;
+  }
+  .banner-row { gap: 6px; }
+  .banner-row .glyph-tile { width: clamp(66px, 21vw, 88px); padding: 5px 5px 4px; }
+  .couplet-columns { gap: 16px; }
+  .glyph-tile { width: clamp(92px, 30vw, 118px); }
+
+  /* Practice Phone Mode: fit comfortably above bottom tab bar */
+  .practice-bar { padding: 6px 10px; gap: 6px; }
+  .practice-bar-left, .practice-bar-right { gap: 5px; }
+  .select-work { max-width: 135px; }
+  .practice-stage { padding: 8px 10px; }
+  .practice-giant-box {
+    width: min(82vw, calc(100dvh - 320px), 420px);
+    height: min(82vw, calc(100dvh - 320px), 420px);
+  }
+  .practice-dock {
+    padding: 7px 10px;
+    gap: 6px;
+  }
+  .dock-nav-row { gap: 6px; }
+  .dock-center-info { gap: 6px; }
+  .dock-pos { font-size: 12.5px; }
+  .dock-step-btn { min-width: 68px; min-height: 34px; padding: 5px 8px; font-size: 12.5px; }
+  .practice-triple-wrap { flex-direction: column; }
+  .practice-triple-item { width: min(64vw, 230px); }
+  .practice-strip-pills { justify-content: flex-start; }
+
+  /* Keep toast safely above fixed bottom bar */
+  .toast {
+    bottom: calc(70px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .page-container { padding: 14px 12px 28px; }
+  .search-hero { padding: 14px; }
+  .hero-strip h2, .search-hero h2 { font-size: 17px; }
+  .compare-grid { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 9px; }
+  .masterworks-grid { grid-template-columns: 1fr; }
+  .format-radio-row.format-3 { grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .format-pill { padding: 8px 4px; font-size: 12px; }
+  .form-field input, .form-field textarea, .search-box-lg input { font-size: 16px; }
 }

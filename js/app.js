@@ -1,12 +1,27 @@
 /**
- * MoYun Calligraphy Frontend Controller
- * 6 modules: 创作集字(+装裱效果) | 碑帖名作 | 搜字字典 | 专注临摹(+拍照叠字+防息屏) | A4打印(+描红+PDF) | 社团心愿单
+ * MoYun Calligraphy Frontend Controller v2
+ * - Sharded on-demand glyph loading & Service Worker offline cache
+ * - Mobile-first spacious layout (1-line editor bar + Bottom Sheet + fixed bottom tab bar)
+ * - IntersectionObserver viewport lazy rendering + skeleton pulse + fallback retry
+ * - Async render race tokens (mount, print preview, picker, search)
+ * - Batch multi-couplet parser + Homograph (一简对多繁) scholarship tips
+ * - Static GitHub Issues wishlist snapshot (campus shared-IP friendly)
  */
 
 (() => {
   const E = window.MoYunEngine;
   const S = window.MoYunStore;
   const $ = (id) => document.getElementById(id);
+
+  const ALL_MODAL_IDS = [
+    "workModal",
+    "pickerModal",
+    "switchMasterModal",
+    "shareModal",
+    "zoomGlyphModal",
+    "saveImageModal",
+    "mobileToolsModal",
+  ];
 
   const app = {
     works: [],
@@ -18,8 +33,8 @@
     editorLayout: "traditional", // traditional | grid | mount
     editorShowGrid: true,
     mountPaper: "red_gold",
-    mountSealText: "墨韵印",
     lastMountCanvas: null,
+    mountToken: 0,
     // Gallery filters
     masterScriptFilter: "全部",
     mwCatFilter: "全部",
@@ -28,10 +43,11 @@
     searchChars: [],
     activeSearchCharIdx: 0,
     searchScriptFilter: "全部",
+    searchToken: 0,
     zoomGlyphDataUrl: "",
     zoomGlyphName: "",
     // Practice mode
-    practiceWork: null, // can be a user work OR a temporary masterwork
+    practiceWork: null,
     practiceMode: "single", // single | triple | strip
     practiceGrid: "mi",
     practiceIndex: 0,
@@ -41,20 +57,26 @@
     overlayCfg: { opacity: 72, scale: 100, x: 0, y: 0, rot: 0 },
     // Work creation/edit modal
     editingWorkId: null,
-    modalFormat: "couplet",
+    modalFormat: "couplet", // couplet | batch | poem
     modalScriptFilter: "全部",
     modalSelectedMasterId: "ds:0",
     // Glyph picker modal
+    pickerWork: null,
     pickerSlotKey: null,
     pickerChar: "",
     pickerVariants: null,
     pickerTab: "primary",
+    pickerToken: 0,
     // Print preview
     printPlan: null,
     currentPage: 0,
     printTimer: null,
+    printPreviewToken: 0,
     // Wishlist
     githubIssues: [],
+    issuesSnapshotUpdatedAt: null,
+    issuesSource: "snapshot", // snapshot | live
+    issuesInFlight: null,
     wishFilter: "all",
   };
 
@@ -63,15 +85,21 @@
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.add("hidden"), 2800);
+    showToast._t = setTimeout(() => el.classList.add("hidden"), 2900);
   }
 
   function escapeHtml(s) {
-    return String(s ?? "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
+    return String(s ?? "").replace(/[&<>"']/g, (m) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    }[m]));
   }
 
   function closeModal(id) {
-    $(id).classList.add("hidden");
+    $(id)?.classList.add("hidden");
   }
 
   function getActiveWork() {
@@ -86,22 +114,79 @@
     return app.printSettings.ink_weight || "normal";
   }
 
-  // Async image loader helper for <img> tags with stale-guard
-  function bindAsyncGlyphImg(imgEl, gid, size = 220, weight = null) {
+  function isWeChatOrMobile() {
+    return /MicroMessenger|iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
+  }
+
+  // ==================== Viewport-Lazy Glyph Image Binding ====================
+  const lazyTasks = new WeakMap();
+  const lazyObserver =
+    typeof IntersectionObserver !== "undefined"
+      ? new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              const imgEl = entry.target;
+              lazyObserver.unobserve(imgEl);
+              const fn = lazyTasks.get(imgEl);
+              if (fn) {
+                lazyTasks.delete(imgEl);
+                fn();
+              }
+            }
+          },
+          { rootMargin: "260px 0px" }
+        )
+      : null;
+
+  function loadGlyphIntoImg(imgEl, gid, size, weight, token) {
+    const box = imgEl.parentElement;
+    E.renderGlyphDataUrl(gid, size, weight, app.customMap, showToast)
+      .then(({ url, fallback }) => {
+        if (imgEl.dataset.token !== token) return;
+        imgEl.src = url;
+        box?.classList.remove("is-loading");
+        const tile = imgEl.closest(".glyph-tile, .compare-card");
+        if (fallback) {
+          imgEl.dataset.fallback = "1";
+          tile?.classList.add("is-fallback");
+        } else {
+          delete imgEl.dataset.fallback;
+        }
+      })
+      .catch(() => {
+        if (imgEl.dataset.token === token) box?.classList.remove("is-loading");
+      });
+  }
+
+  function bindAsyncGlyphImg(imgEl, gid, size = 220, weight = null, eager = false) {
     const w = weight || currentInkWeight();
     const token = `${gid}|${size}|${w}|${Math.random()}`;
     imgEl.dataset.token = token;
-    E.renderGlyphDataUrl(gid, size, w, app.customMap)
-      .then((url) => {
-        if (imgEl.dataset.token === token) imgEl.src = url;
-      })
-      .catch(() => {});
+    const box = imgEl.parentElement;
+    box?.classList.add("is-loading");
+
+    if (eager || !lazyObserver) {
+      loadGlyphIntoImg(imgEl, gid, size, w, token);
+      return;
+    }
+
+    lazyTasks.set(imgEl, () => {
+      if (imgEl.dataset.token === token) {
+        loadGlyphIntoImg(imgEl, gid, size, w, token);
+      }
+    });
+    lazyObserver.observe(imgEl);
   }
 
   // ==================== TAB SWITCHING ====================
-  function switchTab(tab) {
+  async function switchTab(tab) {
     app.activeTab = tab;
-    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".tab-btn").forEach((b) => {
+      const isActive = b.dataset.tab === tab;
+      b.classList.toggle("active", isActive);
+      b.setAttribute("aria-selected", isActive ? "true" : "false");
+    });
     const map = {
       editor: "viewEditor",
       gallery: "viewGallery",
@@ -114,9 +199,11 @@
 
     if (tab === "editor") {
       renderWorkList();
-      renderWorkStage();
+      await renderWorkStage();
     } else if (tab === "gallery") {
       renderMastersGallery();
+      $("masterworksGrid").innerHTML = `<div class="empty-state" style="grid-column:1/-1;">正在加载碑帖名作馆…</div>`;
+      await E.ensureMasterworks().catch(() => []);
       renderMasterworksGrid();
     } else if (tab === "search") {
       if (!$("globalSearchInput").value.trim()) {
@@ -124,16 +211,67 @@
       }
     } else if (tab === "practice") {
       if (!app.practiceWork) app.practiceWork = getActiveWork();
-      renderPracticeView();
+      await renderPracticeView();
     } else if (tab === "print") {
       syncPrintControls();
-      refreshPrintPlan();
+      await refreshPrintPlan();
     } else if (tab === "wishlist") {
-      renderWishlistView();
+      await openWishlistTab();
     }
   }
 
-  // ==================== TAB 1: 创作集字 & 装裱效果 ====================
+  // ==================== TAB 1: 创作集字 & 装裱效果 & Mobile Sheet ====================
+  function syncMobileBarAndSheet() {
+    const sel = $("mobileWorkSelect");
+    if (sel) {
+      sel.innerHTML = "";
+      if (!app.works.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "暂无作品（点右侧 + 新建）";
+        sel.appendChild(opt);
+      } else {
+        app.works.forEach((w) => {
+          const opt = document.createElement("option");
+          opt.value = w.id;
+          opt.textContent = w.title;
+          if (w.id === app.activeWorkId) opt.selected = true;
+          sel.appendChild(opt);
+        });
+      }
+    }
+
+    const mountBtn = $("btnMobileToggleMount");
+    if (mountBtn) {
+      const isMount = app.editorLayout === "mount";
+      mountBtn.textContent = isMount ? "✍ 集字" : "🖼 装裱";
+      mountBtn.classList.toggle("btn-primary", isMount);
+      mountBtn.classList.toggle("btn-secondary", !isMount);
+    }
+
+    const w = getActiveWork();
+    if ($("sheetWorkTitle")) {
+      $("sheetWorkTitle").textContent = w ? w.title : "作品工具";
+    }
+    if ($("sheetMasterTag")) {
+      const m = w ? E.getMasterById(w.masterId) : null;
+      $("sheetMasterTag").textContent = m ? `${m.label}（${m.script}）` : "—";
+    }
+
+    document.querySelectorAll("#editorLayoutToggle .seg-btn, #sheetLayoutToggle .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.layout === app.editorLayout);
+    });
+    $("sheetMountSection")?.classList.toggle("hidden", app.editorLayout !== "mount");
+
+    if ($("sheetMountPaper")) $("sheetMountPaper").value = app.mountPaper;
+    if ($("mountPaperSelect")) $("mountPaperSelect").value = app.mountPaper;
+    if ($("sheetMountSign")) $("sheetMountSign").value = w?.signature || "";
+    if ($("mountSignInput")) $("mountSignInput").value = w?.signature || "";
+    if ($("sheetWeightSelect")) $("sheetWeightSelect").value = currentInkWeight();
+    if ($("sheetToggleGrid")) $("sheetToggleGrid").checked = app.editorShowGrid;
+    if ($("toggleEditorGrid")) $("toggleEditorGrid").checked = app.editorShowGrid;
+  }
+
   function renderWorkList() {
     const list = $("workList");
     $("workCount").textContent = String(app.works.length);
@@ -141,7 +279,9 @@
 
     app.works.forEach((w) => {
       const m = E.getMasterById(w.masterId);
-      const preview = w.format === "couplet" ? `${w.upper || ""} / ${w.lower || ""}` : (w.lines?.[0] || w.text || "").slice(0, 18);
+      const preview = w.format === "couplet"
+        ? `${w.upper || ""} / ${w.lower || ""}`
+        : (w.lines?.[0] || w.text || "").slice(0, 18);
       const div = document.createElement("div");
       div.className = "work-item" + (w.id === app.activeWorkId ? " active" : "");
       div.innerHTML = `
@@ -160,6 +300,7 @@
       });
       list.appendChild(div);
     });
+    syncMobileBarAndSheet();
   }
 
   function makeEditorTile(slot) {
@@ -184,23 +325,32 @@
     return tile;
   }
 
-  function renderWorkStage() {
+  async function renderWorkStage() {
     const w = getActiveWork();
     const stage = $("workStage");
     $("mountToolbar").classList.toggle("hidden", app.editorLayout !== "mount");
     $("editorGridWrap").classList.toggle("hidden", app.editorLayout === "mount");
+    syncMobileBarAndSheet();
 
     if (!w) {
       $("currentWorkTitle").textContent = "暂无作品";
       $("currentWorkMasterTag").textContent = "—";
-      stage.innerHTML = `<div class="empty-state">点击左上角「+ 新建作品」开始五体集字，或去「碑帖名作」挑一篇经典作品导入！</div>`;
+      stage.innerHTML = `<div class="empty-state">点击「+ 新建」开始五体集字，或去「碑帖名作」挑一篇经典作品导入！</div>`;
       return;
     }
 
     const m = E.getMasterById(w.masterId);
     $("currentWorkTitle").textContent = w.title;
     $("currentWorkMasterTag").textContent = `${m.label}（${m.script}）`;
-    $("mountSignInput").value = w.signature || "";
+
+    try {
+      await E.ensureWorkShards(w);
+    } catch (_) {
+      showToast("名家字库索引分片加载失败，请检查网络后重试");
+    }
+
+    // Re-check if active work changed while awaiting shard
+    if (getActiveWork()?.id !== w.id) return;
 
     const slots = E.extractWorkSlots(w, getCustomList());
     stage.innerHTML = "";
@@ -243,7 +393,6 @@
       cols.appendChild(colU);
       stage.appendChild(cols);
     } else if (app.editorLayout === "traditional") {
-      // Poem traditional vertical columns (right-to-left)
       const groups = new Map();
       slots.forEach((s) => {
         if (!groups.has(s.part)) groups.set(s.part, []);
@@ -262,10 +411,11 @@
       wrap.appendChild(rtl);
       stage.appendChild(wrap);
     } else {
-      // Flat large-char grid
       const groups = new Map();
       slots.forEach((s) => {
-        const label = w.format === "couplet" ? ({ upper: "上联", lower: "下联", banner: "横批" }[s.part] || s.partName) : s.partName;
+        const label = w.format === "couplet"
+          ? ({ upper: "上联", lower: "下联", banner: "横批" }[s.part] || s.partName)
+          : s.partName;
         if (!groups.has(label)) groups.set(label, []);
         groups.get(label).push(s);
       });
@@ -282,14 +432,15 @@
     }
   }
 
-  // ==================== 装裱效果图渲染（万年红春联 / 仿古宣纸 + 印章落款） ====================
+  // ==================== 装裱效果图渲染（带并发竞态保护 mountToken） ====================
   async function renderMountPreview(work, slots) {
+    const token = ++app.mountToken;
     const stage = $("workStage");
     stage.innerHTML = `<div class="empty-state">正在渲染装裱效果图…</div>`;
 
     const paper = app.mountPaper;
     const signText = (work.signature || "").trim();
-    const sealText = ($("mountSealInput").value || "墨韵印").trim();
+    const sealText = ($("mountSealInput")?.value || $("sheetMountSeal")?.value || "墨韵印").trim();
     const weight = currentInkWeight();
 
     const palettes = {
@@ -299,11 +450,16 @@
     };
     const pal = palettes[paper] || palettes.red_gold;
 
-    // Render all glyphs cleanly
     const cellPx = 150;
     const glyphCanvases = await Promise.all(
-      slots.map((s) => E.renderGlyphToCanvas(s.gid, cellPx, weight, app.customMap))
+      slots.map((s) => E.renderGlyphToCanvas(s.gid, cellPx, weight, app.customMap, showToast))
     );
+
+    // Abort stale render if user switched mode/paper/work mid-flight
+    if (token !== app.mountToken || app.editorLayout !== "mount") {
+      glyphCanvases.forEach((c) => { if (c) { c.width = 0; c.height = 0; } });
+      return;
+    }
 
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d");
@@ -313,17 +469,12 @@
       ctx.fillStyle = pal.paper;
       ctx.fillRect(x, y, w, h);
       if (pal.flecks) {
-        // Subtle deterministic gold-fleck texture on spring couplet paper
         ctx.fillStyle = "rgba(235, 194, 96, 0.28)";
         let seed = 1337;
         const rand = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
         const cnt = Math.min(260, Math.floor((w * h) / 2400));
         for (let i = 0; i < cnt; i++) {
-          const fx = x + rand() * w;
-          const fy = y + rand() * h;
-          const fw = 2 + rand() * 5;
-          const fh = 1.5 + rand() * 4;
-          ctx.fillRect(fx, fy, fw, fh);
+          ctx.fillRect(x + rand() * w, y + rand() * h, 2 + rand() * 5, 1.5 + rand() * 4);
         }
       }
       ctx.strokeStyle = pal.border;
@@ -349,7 +500,6 @@
         chars.forEach((c, i) => ctx.fillText(c, cx + size / 2, cy + size * (chars.length === 1 ? 0.52 : i === 0 ? 0.3 : 0.74)));
       } else {
         ctx.font = `700 ${Math.round(size * 0.42)}px "KaiTi","STKaiti",serif`;
-        // Right-to-left 2x2 seal layout
         const pos = [[0.72, 0.29], [0.72, 0.73], [0.28, 0.29], [0.28, 0.73]];
         chars.forEach((c, i) => ctx.fillText(c, cx + size * pos[i][0], cy + size * pos[i][1]));
       }
@@ -357,6 +507,7 @@
     };
 
     const drawInkGlyph = (gCanvas, x, y, size) => {
+      if (!gCanvas) return;
       ctx.save();
       ctx.globalCompositeOperation = "multiply";
       ctx.drawImage(gCanvas, x, y, size, size);
@@ -410,24 +561,20 @@
       drawStrip(lowerIdx, leftX);
       drawStrip(upperIdx, rightX);
 
-      // Center subtle title + seal
       if (signText || sealText) {
         const midX = canvas.width / 2;
         const midY = topY + stripH * 0.45;
         if (signText) {
           ctx.save();
-          ctx.fillStyle = paper === "red_gold" ? "rgba(245, 224, 180, 0.75)" : "rgba(60, 50, 40, 0.7)";
+          ctx.fillStyle = paper === "red_gold" ? "rgba(245, 224, 180, 0.78)" : "rgba(60, 50, 40, 0.72)";
           ctx.font = `500 22px "KaiTi","STKaiti",serif`;
           ctx.textAlign = "center";
           [...signText].slice(0, 14).forEach((ch, i) => ctx.fillText(ch, midX, midY - 120 + i * 28));
           ctx.restore();
         }
-        if (sealText) {
-          drawSeal(midX - 24, midY + 120, 48, sealText);
-        }
+        if (sealText) drawSeal(midX - 24, midY + 120, 48, sealText);
       }
     } else {
-      // Traditional Vertical Scroll (中堂 / 竖幅) with auto column-wrap for long texts
       const rawGroups = [];
       let curPart = null;
       slots.forEach((s, i) => {
@@ -440,9 +587,7 @@
       const MAX_PER_COL = 16;
       const groups = [];
       rawGroups.forEach((g) => {
-        for (let k = 0; k < g.length; k += MAX_PER_COL) {
-          groups.push(g.slice(k, k + MAX_PER_COL));
-        }
+        for (let k = 0; k < g.length; k += MAX_PER_COL) groups.push(g.slice(k, k + MAX_PER_COL));
       });
       const chSize = groups.length > 14 ? 64 : 86;
       const colGap = groups.length > 14 ? 14 : 20;
@@ -460,7 +605,6 @@
       const py = (canvas.height - innerH) / 2;
       drawPaperRect(px, py, innerW, innerH);
 
-      // Draw columns from right to left
       let colX = px + innerW - 55 - chSize;
       groups.forEach((indices) => {
         let cy = py + 58;
@@ -471,7 +615,6 @@
         colX -= chSize + colGap;
       });
 
-      // Signature & seal on leftmost column
       if (signText || sealText) {
         const sx = colX + chSize / 2;
         let sy = py + 110;
@@ -486,18 +629,34 @@
           });
           ctx.restore();
         }
-        if (sealText) {
-          drawSeal(sx - 22, sy + 14, 44, sealText);
-        }
+        if (sealText) drawSeal(sx - 22, sy + 14, 44, sealText);
       }
     }
 
+    glyphCanvases.forEach((c) => { if (c) { c.width = 0; c.height = 0; } });
     app.lastMountCanvas = canvas;
     const wrap = document.createElement("div");
     wrap.className = "mount-preview-wrap";
     wrap.appendChild(canvas);
     stage.innerHTML = "";
     stage.appendChild(wrap);
+  }
+
+  function triggerSaveMountImage() {
+    if (!app.lastMountCanvas) {
+      showToast("请先切到「装裱效果」等待预览生成");
+      return;
+    }
+    const w = getActiveWork();
+    const fname = `${w?.title || "墨韵装裱"}_效果图.png`;
+    if (isWeChatOrMobile()) {
+      openSaveImageModal(app.lastMountCanvas.toDataURL("image/png"), fname, "装裱效果图（长按保存）");
+    } else {
+      app.lastMountCanvas.toBlob((blob) => {
+        triggerDownload(blob, fname);
+        showToast("已保存高清装裱效果图 PNG");
+      }, "image/png");
+    }
   }
 
   // ==================== TAB 2: 碑帖名作 & 随便看看 ====================
@@ -525,9 +684,7 @@
           <span>约 ${m.charCount.toLocaleString()} 字</span>
         </div>
       `;
-      card.addEventListener("click", () => {
-        openWorkModal(null, m.id);
-      });
+      card.addEventListener("click", () => openWorkModal(null, m.id));
       grid.appendChild(card);
     });
   }
@@ -535,7 +692,7 @@
   function renderMasterworksGrid() {
     const grid = $("masterworksGrid");
     const q = app.mwSearchText.trim().toLowerCase();
-    const list = E.state.masterworks.filter((mw) => {
+    const list = (E.state.masterworks || []).filter((mw) => {
       if (app.mwCatFilter !== "全部" && mw.category !== app.mwCatFilter) return false;
       if (app.masterScriptFilter !== "全部" && mw.script !== app.masterScriptFilter) return false;
       if (q) {
@@ -560,8 +717,8 @@
     card.className = "mw-card";
     const excerpt =
       mw.format === "couplet"
-        ? `上联：${mw.upper}<br/>下联：${mw.lower}${mw.banner ? `<br/>横批：${mw.banner}` : ""}`
-        : (mw.lines || []).slice(0, 3).join("<br/>") + ((mw.lines || []).length > 3 ? " …" : "");
+        ? `上联：${escapeHtml(mw.upper)}<br/>下联：${escapeHtml(mw.lower)}${mw.banner ? `<br/>横批：${escapeHtml(mw.banner)}` : ""}`
+        : (mw.lines || []).slice(0, 3).map(escapeHtml).join("<br/>") + ((mw.lines || []).length > 3 ? " …" : "");
     card.innerHTML = `
       <div class="mw-card-head">
         <h4 class="mw-title">${escapeHtml(mw.title)}</h4>
@@ -609,9 +766,12 @@
     return card;
   }
 
-  function openRandomMasterwork() {
-    const pool = E.state.masterworks;
-    if (!pool.length) return;
+  async function openRandomMasterwork() {
+    const pool = await E.ensureMasterworks().catch(() => []);
+    if (!pool.length) {
+      showToast("碑帖名作库暂未就绪，请稍后再试");
+      return;
+    }
     const pick = pool[Math.floor(Math.random() * pool.length)];
     app.practiceWork = { ...pick, selections: {} };
     app.practiceIndex = 0;
@@ -619,15 +779,31 @@
     showToast(`🎲 随机推荐：${pick.author} · 《${pick.title}》`);
   }
 
-  // ==================== TAB 3: 搜字字典（搜字 + 搜作品） ====================
-  function runGlobalSearch(rawQuery) {
+  // ==================== TAB 3: 搜字字典（按字哈希分桶按需查 27 体） ====================
+  async function runGlobalSearch(rawQuery) {
     const q = (rawQuery ?? $("globalSearchInput").value).trim();
     $("globalSearchInput").value = q;
     if (!q) return;
 
-    // 1. Check matching classic works / masters
+    const token = ++app.searchToken;
+    const grid = $("searchGlyphResults");
+    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">正在检索五体名家字库…</div>`;
+
+    // 1. Extract CJK characters & load their hash buckets + masterworks in parallel
+    const cjkChars = [...q].filter((ch) => /[\u3400-\u9FFF]/.test(ch));
+    const uniqueChars = [...new Set(cjkChars)].slice(0, 20);
+    app.searchChars = uniqueChars;
+    app.activeSearchCharIdx = 0;
+
+    await Promise.all([
+      E.ensureMasterworks().catch(() => []),
+      uniqueChars[0] ? E.ensureCharBucket(uniqueChars[0]).catch(() => {}) : Promise.resolve(),
+    ]);
+    if (token !== app.searchToken) return;
+
+    // 2. Check matching classic works / masters
     const ql = q.toLowerCase();
-    const matchedWorks = E.state.masterworks.filter((mw) => {
+    const matchedWorks = (E.state.masterworks || []).filter((mw) => {
       const hay = `${mw.title} ${mw.author} ${mw.script} ${mw.dynasty} ${mw.category} ${mw.desc} ${(mw.lines || []).join("")} ${mw.upper || ""} ${mw.lower || ""}`.toLowerCase();
       return hay.includes(ql);
     });
@@ -642,14 +818,8 @@
       worksSec.classList.add("hidden");
     }
 
-    // 2. Extract CJK characters for cross-master glyph comparison
-    const cjkChars = [...q].filter((ch) => /[\u3400-\u9FFF]/.test(ch));
-    const uniqueChars = [...new Set(cjkChars)].slice(0, 20);
-    app.searchChars = uniqueChars;
-    app.activeSearchCharIdx = 0;
-
     renderSearchCharSelector();
-    renderSearchGlyphComparison();
+    await renderSearchGlyphComparison();
   }
 
   function renderSearchCharSelector() {
@@ -673,7 +843,7 @@
     });
   }
 
-  function renderSearchGlyphComparison() {
+  async function renderSearchGlyphComparison() {
     const ch = app.searchChars[app.activeSearchCharIdx];
     const grid = $("searchGlyphResults");
     const filterRow = $("searchFilterRow");
@@ -684,9 +854,13 @@
       return;
     }
 
+    const token = ++app.searchToken;
+    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">正在加载「${escapeHtml(ch)}」的 27 体名家索引…</div>`;
+    await E.ensureCharBucket(ch).catch(() => {});
+    if (token !== app.searchToken) return;
+
     filterRow.classList.remove("hidden");
     const all = E.getAllVariantsForChar(ch, "ds:0", getCustomList());
-    // Flatten across all masters preserving canonical master order
     let items = [
       ...all.primary,
       ...all.lineage,
@@ -697,11 +871,21 @@
       items = items.filter((it) => it.script === app.searchScriptFilter);
     }
 
+    const homographTip = E.getHomographTip(ch);
     $("searchResultHeading").textContent = `「${ch}」字 · 共找到 ${items.length} 个五体名家字形`;
     grid.innerHTML = "";
 
+    if (homographTip) {
+      const tipDiv = document.createElement("div");
+      tipDiv.className = "homograph-banner";
+      tipDiv.style.gridColumn = "1 / -1";
+      tipDiv.style.borderRadius = "8px";
+      tipDiv.textContent = `⚠️ 一简对多繁提醒：${homographTip}`;
+      grid.appendChild(tipDiv);
+    }
+
     if (!items.length) {
-      grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">该书体分类下暂未找到「${escapeHtml(ch)}」字，试试切换到「全部」。</div>`;
+      grid.innerHTML += `<div class="empty-state" style="grid-column:1/-1;">该书体分类下暂未找到「${escapeHtml(ch)}」字，试试切换到「全部」。</div>`;
       return;
     }
 
@@ -726,7 +910,7 @@
     $("zoomGlyphMeta").textContent = metaLabel;
     $("zoomGlyphImg").removeAttribute("src");
     $("zoomGlyphModal").classList.remove("hidden");
-    const url = await E.renderGlyphDataUrl(gid, 720, currentInkWeight(), app.customMap);
+    const { url } = await E.renderGlyphDataUrl(gid, 720, currentInkWeight(), app.customMap, showToast);
     app.zoomGlyphDataUrl = url;
     app.zoomGlyphName = `${ch}_${metaLabel.replace(/[^\u4e00-\u9fa5a-zA-Z0-9]/g, "_")}.png`;
     $("zoomGlyphImg").src = url;
@@ -762,7 +946,7 @@
     ovImg.style.transform = `translate(${c.x}px, ${c.y}px) scale(${c.scale / 100}) rotate(${c.rot}deg)`;
   }
 
-  function renderPracticeView() {
+  async function renderPracticeView() {
     syncPracticeWorkSelect();
     const w = app.practiceWork || getActiveWork();
     const stage = $("practiceStage");
@@ -775,6 +959,8 @@
       pillsEl.innerHTML = "";
       return;
     }
+
+    await E.ensureWorkShards(w).catch(() => {});
 
     const slots = E.extractWorkSlots(w, getCustomList());
     if (!slots.length) {
@@ -806,18 +992,18 @@
         </div>
         <div class="practice-single-hint">
           <span class="source-pill ${desc.cls}">${escapeHtml(desc.fullLabel)}</span>
-          <span>点字可换写法 · 左右滑切字 · 点上方「📷 叠字对临」可拍临作纠偏</span>
+          <span>点字换写法 · 左右滑切字 · 点「📷 叠字」拍临作纠偏</span>
         </div>
       `;
       stage.appendChild(wrap);
-      bindAsyncGlyphImg($("practiceGiantImg"), cur.gid, 720);
+      bindAsyncGlyphImg($("practiceGiantImg"), cur.gid, 720, null, true);
       applyOverlayTransform();
 
       $("practiceGiantBox").addEventListener("click", () => {
         openPicker(cur.slotKey, cur.char, `${cur.partName}${cur.partPos}`, w);
       });
 
-      // Preload neighbor glyphs for instant swipe
+      // Preload neighbor glyphs gently
       [-1, 1, 2].forEach((offset) => {
         const nb = slots[app.practiceIndex + offset];
         if (nb) E.renderGlyphDataUrl(nb.gid, 720, currentInkWeight(), app.customMap).catch(() => {});
@@ -842,7 +1028,7 @@
             <span class="source-pill ${d.cls}">${escapeHtml(d.label)}</span>
           </div>
         `;
-        bindAsyncGlyphImg(item.querySelector("img"), s.gid, 420);
+        bindAsyncGlyphImg(item.querySelector("img"), s.gid, 420, null, true);
         item.addEventListener("click", () => {
           if (absIdx === app.practiceIndex) {
             openPicker(s.slotKey, s.char, `${s.partName}${s.partPos}`, w);
@@ -875,7 +1061,6 @@
       stage.appendChild(wrap);
     }
 
-    // Bottom quick-jump character strip
     pillsEl.innerHTML = "";
     let prevPart = null;
     slots.forEach((s, idx) => {
@@ -918,7 +1103,7 @@
     if (app.wakeLock) {
       await app.wakeLock.release();
       app.wakeLock = null;
-      btn.textContent = "☀ 防息屏";
+      btn.textContent = "☀ 常亮";
       btn.classList.remove("btn-primary");
       btn.classList.add("btn-secondary");
       showToast("已关闭防息屏");
@@ -936,16 +1121,16 @@
       showToast("已开启屏幕常亮，安心挥毫吧！");
       app.wakeLock.addEventListener("release", () => {
         app.wakeLock = null;
-        btn.textContent = "☀ 防息屏";
+        btn.textContent = "☀ 常亮";
         btn.classList.remove("btn-primary");
         btn.classList.add("btn-secondary");
       });
     } catch (_) {
-      showToast("屏幕常亮需在 HTTPS 网址下启用（部署到 GitHub Pages 后原生支持）");
+      showToast("屏幕常亮需在 HTTPS 网址下启用");
     }
   }
 
-  // ==================== TAB 5: A4 打印 & 300 DPI PDF ====================
+  // ==================== TAB 5: A4 打印 & 300 DPI PDF (with printPreviewToken race guard) ====================
   function syncPrintControls() {
     const ps = app.printSettings;
     $("cellMmSlider").value = String(ps.cell_mm);
@@ -987,10 +1172,14 @@
   function schedulePrintRefresh() {
     S.savePrintSettings(app.printSettings);
     clearTimeout(app.printTimer);
-    app.printTimer = setTimeout(() => refreshPrintPlan(), 120);
+    app.printTimer = setTimeout(() => refreshPrintPlan(), 130);
   }
 
   async function refreshPrintPlan() {
+    const selSet = new Set(app.printSettings.selected_work_ids || app.works.map((w) => w.id));
+    const selectedWorks = app.works.filter((w) => selSet.has(w.id));
+    await Promise.all(selectedWorks.map((w) => E.ensureWorkShards(w).catch(() => {})));
+
     const plan = E.computePrintPlan(app.works, app.printSettings, getCustomList());
     app.printPlan = plan;
     if (app.currentPage >= plan.total_pages) app.currentPage = Math.max(0, plan.total_pages - 1);
@@ -1021,14 +1210,17 @@
   }
 
   async function renderCurrentPrintPreview() {
+    const token = ++app.printPreviewToken;
     const plan = app.printPlan;
     const canvas = $("a4PreviewCanvas");
     const loading = $("a4Loading");
+
     if (!plan || plan.total_pages === 0) {
       $("pageIndicator").textContent = "第 0 / 0 页";
       $("pageSubtitle").textContent = "请在左侧勾选至少一篇作品";
       canvas.width = 400;
       canvas.height = 120;
+      loading.classList.add("hidden");
       return;
     }
 
@@ -1040,11 +1232,18 @@
     loading.classList.remove("hidden");
     try {
       const rendered = await E.renderA4PageCanvas(plan, app.currentPage, 110, app.customMap);
+      if (token !== app.printPreviewToken) {
+        rendered.width = 0;
+        rendered.height = 0;
+        return;
+      }
       canvas.width = rendered.width;
       canvas.height = rendered.height;
       canvas.getContext("2d").drawImage(rendered, 0, 0);
+      rendered.width = 0;
+      rendered.height = 0;
     } finally {
-      loading.classList.add("hidden");
+      if (token === app.printPreviewToken) loading.classList.add("hidden");
     }
   }
 
@@ -1054,10 +1253,6 @@
     $("saveImageTitle").textContent = title;
     $("saveImagePreview").src = dataUrl;
     $("saveImageModal").classList.remove("hidden");
-  }
-
-  function isWeChatOrMobile() {
-    return /MicroMessenger|iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
   }
 
   async function handleExportPdf() {
@@ -1104,7 +1299,8 @@
         triggerDownload(blob, fname);
         showToast("已下载当前页 300 DPI 高清 PNG");
       }
-      c.width = 0; c.height = 0;
+      c.width = 0;
+      c.height = 0;
     } finally {
       btn.disabled = false;
       btn.textContent = orig;
@@ -1121,26 +1317,68 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   }
 
-  // ==================== TAB 6: 社团心愿单 & GitHub Issues ====================
-  async function fetchGithubIssues() {
+  // ==================== TAB 6: 社团心愿单（静态快照优先 + 主动刷新限流保护） ====================
+  async function openWishlistTab() {
+    await E.ensureRoadmap().catch(() => []);
+    const cachedLive = S.loadCachedLiveIssues();
+    if (cachedLive) {
+      app.githubIssues = cachedLive;
+      app.issuesSource = "live";
+    } else if (!app.githubIssues.length) {
+      const snap = await E.loadIssuesSnapshot();
+      app.githubIssues = Array.isArray(snap.issues) ? snap.issues : [];
+      app.issuesSnapshotUpdatedAt = snap.updatedAt || null;
+      app.issuesSource = "snapshot";
+    }
+    renderWishlistView();
+  }
+
+  async function fetchLiveGithubIssues() {
+    if (app.issuesInFlight) return app.issuesInFlight;
     const url = `https://api.github.com/repos/${S.GITHUB_OWNER}/${S.GITHUB_REPO}/issues?state=all&per_page=40`;
-    try {
-      const resp = await fetch(url, { headers: { Accept: "application/vnd.github+json" } });
-      if (!resp.ok) return;
-      const arr = await resp.json();
-      if (Array.isArray(arr)) {
-        app.githubIssues = arr.filter((x) => !x.pull_request);
+    app.issuesInFlight = (async () => {
+      try {
+        const resp = await fetch(url, { headers: { Accept: "application/vnd.github+json" } });
+        if (resp.status === 403 || resp.status === 429) {
+          showToast("GitHub 公共接口暂时达到校园网共享限流，已继续展示离线静态快照");
+          return false;
+        }
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const arr = await resp.json();
+        if (Array.isArray(arr)) {
+          app.githubIssues = arr.filter((x) => !x.pull_request);
+          app.issuesSource = "live";
+          S.saveCachedLiveIssues(app.githubIssues);
+          return true;
+        }
+        return false;
+      } catch (_) {
+        showToast("实时拉取失败，当前展示静态快照数据");
+        return false;
+      } finally {
+        app.issuesInFlight = null;
       }
-    } catch (_) {}
+    })();
+    return app.issuesInFlight;
   }
 
   function renderWishlistView() {
     const voted = S.loadVotedIds();
     const statusLabels = { collecting: "待收集", in_progress: "制作中", done: "已上线" };
 
-    // Merge GitHub Issues + built-in roadmap
+    const metaEl = $("wishSnapshotMeta");
+    if (metaEl) {
+      if (app.issuesSource === "live") {
+        metaEl.textContent = "数据来源：GitHub 实时心愿墙（本地 15 分钟缓存保护）";
+      } else if (app.issuesSnapshotUpdatedAt) {
+        metaEl.textContent = `数据来源：离线静态快照（更新于 ${new Date(app.issuesSnapshotUpdatedAt).toLocaleString()}，百人共用校园网零限流）`;
+      } else {
+        metaEl.textContent = "数据来源：社团路线图与离线快照（点击右上角可手动拉取实时心愿）";
+      }
+    }
+
     const ghMapped = app.githubIssues.map((iss) => {
-      const labelNames = (iss.labels || []).map((l) => l.name);
+      const labelNames = (iss.labels || []).map((l) => (typeof l === "string" ? l : l.name));
       let status = iss.state === "closed" ? "done" : "collecting";
       if (labelNames.some((n) => /progress|制作中|doing/i.test(n))) status = "in_progress";
       return {
@@ -1150,13 +1388,13 @@
         category: labelNames[0] || "社团心愿",
         title: iss.title,
         desc: (iss.body || "").slice(0, 260),
-        author: iss.user?.login || "社友",
+        author: iss.user?.login || iss.author || "社友",
         status,
-        votes: (iss.reactions?.["+1"] || 0) + 1,
+        votes: (iss.reactions?.["+1"] ?? iss.votes ?? 0) + 1,
       };
     });
 
-    const combined = [...ghMapped, ...E.state.roadmap].filter(
+    const combined = [...ghMapped, ...(E.state.roadmap || [])].filter(
       (x) => app.wishFilter === "all" || x.status === app.wishFilter
     );
 
@@ -1170,7 +1408,7 @@
       const card = document.createElement("div");
       card.className = "wish-card";
       card.innerHTML = `
-        <button class="vote-btn ${isVoted ? "voted" : ""}" title="${item.isGithub ? "去 GitHub 点赞支持" : "点赞支持"}">
+        <button class="vote-btn ${isVoted ? "voted" : ""}" title="${item.isGithub ? "去 GitHub 点赞支持" : "本机点赞支持"}">
           <span>👍</span>
           <span>${count}</span>
         </button>
@@ -1195,7 +1433,6 @@
       list.appendChild(card);
     });
 
-    // Local wishes block
     const locals = S.loadLocalWishes();
     const localBlock = $("localWishesBlock");
     const localList = $("localWishesList");
@@ -1228,10 +1465,10 @@
     }
   }
 
-  // ==================== MODAL: 新建 / 编辑作品（先选书体名家再填内容） ====================
+  // ==================== MODAL: 新建 / 编辑作品（支持批量多副对联） ====================
   function openWorkModal(work = null, preselectMasterId = null) {
     app.editingWorkId = work ? work.id : null;
-    app.modalFormat = work ? work.format : "couplet";
+    app.modalFormat = work ? (work.format || "couplet") : "couplet";
     app.modalSelectedMasterId = preselectMasterId || (work ? work.masterId : "ds:0");
     app.modalScriptFilter = "全部";
 
@@ -1240,7 +1477,12 @@
     $("wInputUpper").value = work ? work.upper || "" : "";
     $("wInputLower").value = work ? work.lower || "" : "";
     $("wInputBanner").value = work ? work.banner || "" : "";
+    $("wInputBatch").value = "";
     $("wInputText").value = work ? (work.lines ? work.lines.join("\n") : work.text || "") : "";
+
+    // Hide batch option when editing a single existing work
+    const batchBtn = document.querySelector('#formatSelector .format-pill[data-fmt="batch"]');
+    if (batchBtn) batchBtn.classList.toggle("hidden", Boolean(work));
 
     syncWorkModalFormatUI();
     document.querySelectorAll("#modalScriptFilter .chip").forEach((c) => c.classList.toggle("active", c.dataset.script === "全部"));
@@ -1252,8 +1494,10 @@
     document.querySelectorAll("#formatSelector .format-pill").forEach((b) => {
       b.classList.toggle("active", b.dataset.fmt === app.modalFormat);
     });
+    $("singleTitleField").classList.toggle("hidden", app.modalFormat === "batch");
     $("coupletFieldsGroup").classList.toggle("hidden", app.modalFormat !== "couplet");
-    $("poemFieldsGroup").classList.toggle("hidden", app.modalFormat === "couplet");
+    $("batchFieldsGroup").classList.toggle("hidden", app.modalFormat !== "batch");
+    $("poemFieldsGroup").classList.toggle("hidden", app.modalFormat !== "poem");
   }
 
   function renderModalMasterGrid() {
@@ -1286,6 +1530,33 @@
   function saveWorkModal() {
     const fmt = app.modalFormat;
     const masterId = app.modalSelectedMasterId;
+    const m = E.getMasterById(masterId);
+
+    if (fmt === "batch" && !app.editingWorkId) {
+      const rawBatch = $("wInputBatch").value.trim();
+      const created = S.parseBatchCouplets(rawBatch, masterId, m.name);
+      if (!created.length) {
+        showToast("未能识别出对联，请每副之间空一行或加上「上联/下联/横批」");
+        return;
+      }
+      app.works = [...created, ...app.works];
+      app.activeWorkId = created[0].id;
+      app.practiceWork = created[0];
+      app.practiceIndex = 0;
+      if (Array.isArray(app.printSettings.selected_work_ids)) {
+        app.printSettings.selected_work_ids = [
+          ...created.map((c) => c.id),
+          ...app.printSettings.selected_work_ids,
+        ];
+        S.savePrintSettings(app.printSettings);
+      }
+      S.saveWorks(app.works);
+      closeModal("workModal");
+      switchTab("editor");
+      showToast(`已一次性批量生成 ${created.length} 副「${m.name}」对联！`);
+      return;
+    }
+
     const upper = $("wInputUpper").value.trim();
     const lower = $("wInputLower").value.trim();
     const banner = $("wInputBanner").value.trim();
@@ -1296,14 +1567,13 @@
       showToast("请至少输入上联、下联或横批");
       return;
     }
-    if (fmt !== "couplet" && !lines.length) {
+    if (fmt === "poem" && !lines.length) {
       showToast("请输入要集字的正文内容");
       return;
     }
 
     let title = $("wInputTitle").value.trim();
     if (!title) {
-      const m = E.getMasterById(masterId);
       const snippet = fmt === "couplet" ? (upper || lower || banner).slice(0, 6) : lines[0].slice(0, 6);
       title = `${m.name} · ${snippet}`;
     }
@@ -1356,8 +1626,9 @@
     showToast("已生成集字作品！");
   }
 
-  // ==================== MODAL: 单字字形切换 ====================
-  function openPicker(slotKey, ch, posLabel, targetWork) {
+  // ==================== MODAL: 单字字形切换（按需加载分桶 + 一简对多繁提醒） ====================
+  async function openPicker(slotKey, ch, posLabel, targetWork) {
+    const token = ++app.pickerToken;
     app.pickerWork = targetWork || getActiveWork();
     app.pickerSlotKey = slotKey;
     app.pickerChar = ch;
@@ -1367,6 +1638,21 @@
     $("pickerPosLabel").textContent = posLabel;
     $("applyAllSameChar").checked = false;
 
+    const tip = E.getHomographTip(ch);
+    const hb = $("homographBanner");
+    if (tip) {
+      hb.textContent = `⚠️ 一简对多繁提醒：${tip}`;
+      hb.classList.remove("hidden");
+    } else {
+      hb.classList.add("hidden");
+    }
+
+    $("pickerGrid").innerHTML = `<div class="empty-state">正在加载「${escapeHtml(ch)}」的历代真迹变体…</div>`;
+    $("pickerModal").classList.remove("hidden");
+
+    await E.ensureCharBucket(ch).catch(() => {});
+    if (token !== app.pickerToken) return;
+
     const v = E.getAllVariantsForChar(ch, app.pickerWork?.masterId || "ds:0", getCustomList());
     app.pickerVariants = v;
     $("cntPrimary").textContent = String(v.primary.length);
@@ -1375,11 +1661,9 @@
     $("cntWebfonts").textContent = String(v.webfonts.length);
     $("cntCustom").textContent = String(v.custom.length + v.system.length);
 
-    // Choose smartest initial tab
     app.pickerTab = v.primary.length ? "primary" : v.lineage.length ? "lineage" : v.others.length ? "others" : "webfonts";
     renderPickerTabs();
     renderPickerGrid();
-    $("pickerModal").classList.remove("hidden");
   }
 
   function renderPickerTabs() {
@@ -1434,7 +1718,6 @@
       w.selections[app.pickerSlotKey] = gid;
     }
 
-    // Persist if this work is in user's works list
     if (app.works.some((x) => x.id === w.id)) {
       S.saveWorks(app.works);
     }
@@ -1448,7 +1731,6 @@
     if (!file || !app.pickerChar) return;
     const reader = new FileReader();
     reader.onload = () => {
-      // Compress uploaded image down to 360x360 so localStorage 5MB quota is never exceeded
       const img = new Image();
       img.onload = () => {
         const maxSide = 360;
@@ -1461,14 +1743,101 @@
         ctx.fillRect(0, 0, c.width, c.height);
         ctx.drawImage(img, 0, 0, c.width, c.height);
         const compactUrl = c.toDataURL("image/jpeg", 0.88);
-        const saved = S.saveCustomGlyph(app.pickerChar, compactUrl);
+        const res = S.saveCustomGlyph(app.pickerChar, compactUrl);
+        if (!res.ok) {
+          showToast(res.error);
+          return;
+        }
         app.customMap = S.loadCustomGlyphs();
-        applyGlyphSelection(saved.id);
+        applyGlyphSelection(res.item.id);
       };
       img.onerror = () => showToast("图片读取失败，请换一张图片重试");
       img.src = reader.result;
     };
     reader.readAsDataURL(file);
+  }
+
+  // ==================== Shared Editor Actions (Desktop + Mobile Sheet) ====================
+  function openSwitchMasterModal() {
+    const w = getActiveWork();
+    if (!w) return;
+    const grid = $("switchMasterGrid");
+    grid.innerHTML = "";
+    E.state.masters.forEach((m) => {
+      const card = document.createElement("div");
+      card.className = "mp-card" + (m.id === w.masterId ? " active" : "");
+      card.innerHTML = `
+        <div class="mp-name">
+          <span>${escapeHtml(m.name)}</span>
+          <span class="script-pill s-${escapeHtml(m.script)}">${escapeHtml(m.script)}</span>
+        </div>
+        <div class="mp-sub">${escapeHtml(m.work)}</div>
+      `;
+      card.addEventListener("click", () => {
+        w.masterId = m.id;
+        w.selections = {};
+        S.saveWorks(app.works);
+        closeModal("switchMasterModal");
+        renderWorkList();
+        renderWorkStage();
+        showToast(`整篇已切换为：${m.label}`);
+      });
+      grid.appendChild(card);
+    });
+    $("switchMasterModal").classList.remove("hidden");
+  }
+
+  function deleteActiveWork() {
+    const w = getActiveWork();
+    if (!w || !confirm(`确定删除「${w.title}」吗？`)) return;
+    app.works = app.works.filter((x) => x.id !== w.id);
+    app.activeWorkId = app.works[0]?.id || null;
+    S.saveWorks(app.works);
+    renderWorkList();
+    renderWorkStage();
+    showToast("已删除作品");
+  }
+
+  function openShareModal() {
+    const w = getActiveWork();
+    if (!w) return;
+    const { url, customCount } = S.encodeShareWork(w);
+    $("shareUrlBox").value = url;
+    const warn = $("shareCustomWarn");
+    if (customCount > 0) {
+      warn.textContent = `提示：当前作品含 ${customCount} 个本地上传的自定义单字，同步链接不含自定义图片，目标设备会自动按名家字形补位；如需完整备份迁移请用「导出备份 JSON」。`;
+      warn.classList.remove("hidden");
+    } else {
+      warn.classList.add("hidden");
+    }
+    $("shareModal").classList.remove("hidden");
+  }
+
+  function exportAllWorksJson() {
+    const json = S.exportWorksBundle(app.works, app.customMap);
+    triggerDownload(
+      new Blob([json], { type: "application/json" }),
+      `墨韵集字备份_${new Date().toISOString().slice(0, 10)}.json`
+    );
+    showToast("已导出作品配置与自定义单字 JSON");
+  }
+
+  function setEditorLayout(layout) {
+    app.editorLayout = layout;
+    syncMobileBarAndSheet();
+    renderWorkStage();
+  }
+
+  function syncWeight(val) {
+    app.printSettings.ink_weight = val;
+    S.savePrintSettings(app.printSettings);
+    $("editorWeightSelect").value = val;
+    $("practiceWeightSelect").value = val;
+    $("printWeightSelect").value = val;
+    if ($("sheetWeightSelect")) $("sheetWeightSelect").value = val;
+    if (app.activeTab === "editor") renderWorkStage();
+    else if (app.activeTab === "practice") renderPracticeView();
+    else if (app.activeTab === "print") schedulePrintRefresh();
   }
 
   // ==================== EVENTS BINDING ====================
@@ -1479,6 +1848,7 @@
     });
     $("btnQuickRandom").addEventListener("click", openRandomMasterwork);
     $("btnGalleryRandom").addEventListener("click", openRandomMasterwork);
+    $("btnRetryBoot").addEventListener("click", () => boot());
 
     document.querySelectorAll("[data-close]").forEach((el) => {
       el.addEventListener("click", () => closeModal(el.dataset.close));
@@ -1486,119 +1856,131 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        ["workModal", "pickerModal", "switchMasterModal", "shareModal", "zoomGlyphModal", "saveImageModal"].forEach(closeModal);
+        ALL_MODAL_IDS.forEach(closeModal);
         return;
       }
-      const anyModal = ["workModal", "pickerModal", "switchMasterModal", "shareModal", "zoomGlyphModal", "saveImageModal"].some(
-        (id) => !$(id).classList.contains("hidden")
-      );
+      const anyModal = ALL_MODAL_IDS.some((id) => !$(id)?.classList.contains("hidden"));
       if (!anyModal && app.activeTab === "practice" && app.practiceMode !== "strip") {
         if (e.key === "ArrowLeft") { e.preventDefault(); stepPractice(-1); }
         else if (e.key === "ArrowRight") { e.preventDefault(); stepPractice(1); }
       }
     });
 
-    // Editor events
+    // Desktop Editor actions
     $("btnNewWork").addEventListener("click", () => openWorkModal(null));
     $("btnEditWork").addEventListener("click", () => openWorkModal(getActiveWork()));
-    $("btnDeleteWork").addEventListener("click", () => {
-      const w = getActiveWork();
-      if (!w || !confirm(`确定删除「${w.title}」吗？`)) return;
-      app.works = app.works.filter((x) => x.id !== w.id);
-      app.activeWorkId = app.works[0]?.id || null;
-      S.saveWorks(app.works);
-      renderWorkList();
+    $("btnDeleteWork").addEventListener("click", deleteActiveWork);
+    $("btnChangeAllMaster").addEventListener("click", openSwitchMasterModal);
+
+    document.querySelectorAll("#editorLayoutToggle .seg-btn, #sheetLayoutToggle .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => setEditorLayout(b.dataset.layout));
+    });
+
+    const toggleGrid = (checked) => {
+      app.editorShowGrid = checked;
+      syncMobileBarAndSheet();
       renderWorkStage();
-      showToast("已删除作品");
-    });
-
-    $("btnChangeAllMaster").addEventListener("click", () => {
-      const w = getActiveWork();
-      if (!w) return;
-      const grid = $("switchMasterGrid");
-      grid.innerHTML = "";
-      E.state.masters.forEach((m) => {
-        const card = document.createElement("div");
-        card.className = "mp-card" + (m.id === w.masterId ? " active" : "");
-        card.innerHTML = `
-          <div class="mp-name">
-            <span>${escapeHtml(m.name)}</span>
-            <span class="script-pill s-${escapeHtml(m.script)}">${escapeHtml(m.script)}</span>
-          </div>
-          <div class="mp-sub">${escapeHtml(m.work)}</div>
-        `;
-        card.addEventListener("click", () => {
-          w.masterId = m.id;
-          w.selections = {};
-          S.saveWorks(app.works);
-          closeModal("switchMasterModal");
-          renderWorkList();
-          renderWorkStage();
-          showToast(`整篇已切换为：${m.label}`);
-        });
-        grid.appendChild(card);
-      });
-      $("switchMasterModal").classList.remove("hidden");
-    });
-
-    document.querySelectorAll("#editorLayoutToggle .seg-btn").forEach((b) => {
-      b.addEventListener("click", () => {
-        app.editorLayout = b.dataset.layout;
-        document.querySelectorAll("#editorLayoutToggle .seg-btn").forEach((x) => x.classList.toggle("active", x === b));
-        renderWorkStage();
-      });
-    });
-
-    $("toggleEditorGrid").addEventListener("change", (e) => {
-      app.editorShowGrid = e.target.checked;
-      renderWorkStage();
-    });
-
-    const syncWeight = (val) => {
-      app.printSettings.ink_weight = val;
-      S.savePrintSettings(app.printSettings);
-      $("editorWeightSelect").value = val;
-      $("practiceWeightSelect").value = val;
-      $("printWeightSelect").value = val;
-      if (app.activeTab === "editor") renderWorkStage();
-      else if (app.activeTab === "practice") renderPracticeView();
-      else if (app.activeTab === "print") schedulePrintRefresh();
     };
+    $("toggleEditorGrid").addEventListener("change", (e) => toggleGrid(e.target.checked));
+    $("sheetToggleGrid").addEventListener("change", (e) => toggleGrid(e.target.checked));
+
     $("editorWeightSelect").addEventListener("change", (e) => syncWeight(e.target.value));
     $("practiceWeightSelect").addEventListener("change", (e) => syncWeight(e.target.value));
     $("printWeightSelect").addEventListener("change", (e) => syncWeight(e.target.value));
+    $("sheetWeightSelect").addEventListener("change", (e) => syncWeight(e.target.value));
 
-    // Mounting controls
-    $("mountPaperSelect").addEventListener("change", (e) => {
-      app.mountPaper = e.target.value;
-      renderWorkStage();
-    });
-    $("mountSignInput").addEventListener("input", (e) => {
+    // Mounting controls (synced between desktop toolbar & mobile bottom sheet)
+    const setPaper = (val) => {
+      app.mountPaper = val;
+      $("mountPaperSelect").value = val;
+      $("sheetMountPaper").value = val;
+      if (app.editorLayout === "mount") renderWorkStage();
+    };
+    $("mountPaperSelect").addEventListener("change", (e) => setPaper(e.target.value));
+    $("sheetMountPaper").addEventListener("change", (e) => setPaper(e.target.value));
+
+    const setSignature = (val) => {
       const w = getActiveWork();
+      $("mountSignInput").value = val;
+      $("sheetMountSign").value = val;
       if (w) {
-        w.signature = e.target.value;
+        w.signature = val;
         S.saveWorks(app.works);
         clearTimeout(app._mountTimer);
-        app._mountTimer = setTimeout(() => renderWorkStage(), 260);
+        app._mountTimer = setTimeout(() => {
+          if (app.editorLayout === "mount") renderWorkStage();
+        }, 260);
       }
-    });
-    $("mountSealInput").addEventListener("input", () => {
+    };
+    $("mountSignInput").addEventListener("input", (e) => setSignature(e.target.value));
+    $("sheetMountSign").addEventListener("input", (e) => setSignature(e.target.value));
+
+    const setSeal = (val) => {
+      $("mountSealInput").value = val;
+      $("sheetMountSeal").value = val;
       clearTimeout(app._mountTimer);
-      app._mountTimer = setTimeout(() => renderWorkStage(), 260);
+      app._mountTimer = setTimeout(() => {
+        if (app.editorLayout === "mount") renderWorkStage();
+      }, 260);
+    };
+    $("mountSealInput").addEventListener("input", (e) => setSeal(e.target.value));
+    $("sheetMountSeal").addEventListener("input", (e) => setSeal(e.target.value));
+
+    $("btnDownloadMount").addEventListener("click", triggerSaveMountImage);
+    $("btnSheetSaveMount").addEventListener("click", () => {
+      closeModal("mobileToolsModal");
+      triggerSaveMountImage();
     });
-    $("btnDownloadMount").addEventListener("click", () => {
-      if (!app.lastMountCanvas) return;
-      const w = getActiveWork();
-      const fname = `${w?.title || "墨韵装裱"}_效果图.png`;
-      if (isWeChatOrMobile()) {
-        openSaveImageModal(app.lastMountCanvas.toDataURL("image/png"), fname, "装裱效果图（长按保存）");
-      } else {
-        app.lastMountCanvas.toBlob((blob) => {
-          triggerDownload(blob, fname);
-          showToast("已保存高清装裱效果图 PNG");
-        }, "image/png");
-      }
+
+    // Mobile 1-line bar & Bottom Sheet actions
+    $("mobileWorkSelect").addEventListener("change", (e) => {
+      const w = app.works.find((x) => x.id === e.target.value);
+      if (!w) return;
+      app.activeWorkId = w.id;
+      app.practiceWork = w;
+      app.practiceIndex = 0;
+      renderWorkList();
+      renderWorkStage();
     });
+    $("btnMobileNewWork").addEventListener("click", () => openWorkModal(null));
+    $("btnMobileToggleMount").addEventListener("click", () => {
+      setEditorLayout(app.editorLayout === "mount" ? "traditional" : "mount");
+    });
+    $("btnOpenMobileTools").addEventListener("click", () => {
+      syncMobileBarAndSheet();
+      $("mobileToolsModal").classList.remove("hidden");
+    });
+    $("btnSheetGoPractice").addEventListener("click", () => {
+      closeModal("mobileToolsModal");
+      app.practiceWork = getActiveWork();
+      app.practiceIndex = 0;
+      switchTab("practice");
+    });
+    $("btnSheetSwitchMaster").addEventListener("click", () => {
+      closeModal("mobileToolsModal");
+      openSwitchMasterModal();
+    });
+    $("btnSheetEditWork").addEventListener("click", () => {
+      closeModal("mobileToolsModal");
+      openWorkModal(getActiveWork());
+    });
+    $("btnSheetShareWork").addEventListener("click", () => {
+      closeModal("mobileToolsModal");
+      openShareModal();
+    });
+    $("btnSheetImportJson").addEventListener("click", () => {
+      closeModal("mobileToolsModal");
+      $("importJsonInput").click();
+    });
+    $("btnSheetExportJson").addEventListener("click", () => {
+      closeModal("mobileToolsModal");
+      exportAllWorksJson();
+    });
+    $("btnSheetDeleteWork").addEventListener("click", () => {
+      closeModal("mobileToolsModal");
+      deleteActiveWork();
+    });
+
     $("btnSaveImageDirect").addEventListener("click", () => {
       if (!app._saveImgUrl) return;
       const a = document.createElement("a");
@@ -1614,12 +1996,7 @@
     });
 
     // Share / Import / Export
-    $("btnShareWork").addEventListener("click", () => {
-      const w = getActiveWork();
-      if (!w) return;
-      $("shareUrlBox").value = S.encodeShareWork(w);
-      $("shareModal").classList.remove("hidden");
-    });
+    $("btnShareWork").addEventListener("click", openShareModal);
     $("btnCopyShareUrl").addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText($("shareUrlBox").value);
@@ -1630,11 +2007,7 @@
         showToast("已复制链接");
       }
     });
-    $("btnExportJsonTop").addEventListener("click", () => {
-      const json = S.exportWorksBundle(app.works);
-      triggerDownload(new Blob([json], { type: "application/json" }), `墨韵集字备份_${new Date().toISOString().slice(0, 10)}.json`);
-      showToast("已导出作品配置 JSON");
-    });
+    $("btnExportJsonTop").addEventListener("click", exportAllWorksJson);
     $("btnImportJsonTop").addEventListener("click", () => $("importJsonInput").click());
     $("importJsonInput").addEventListener("change", (e) => {
       const f = e.target.files?.[0];
@@ -1642,7 +2015,9 @@
       const reader = new FileReader();
       reader.onload = () => {
         try {
-          const imported = S.parseImportedBundle(reader.result);
+          const { works: imported, customGlyphs } = S.parseImportedBundle(reader.result);
+          const merged = S.mergeCustomGlyphs(customGlyphs);
+          app.customMap = S.loadCustomGlyphs();
           app.works = [...imported, ...app.works];
           app.activeWorkId = imported[0].id;
           app.printSettings.selected_work_ids = app.works.map((w) => w.id);
@@ -1650,7 +2025,8 @@
           S.savePrintSettings(app.printSettings);
           renderWorkList();
           renderWorkStage();
-          showToast(`成功导入 ${imported.length} 篇作品！`);
+          const extra = merged.count > 0 ? `（含 ${merged.count} 个自定义单字）` : "";
+          showToast(`成功导入 ${imported.length} 篇作品${extra}！`);
         } catch (err) {
           showToast("导入失败：" + err.message);
         }
@@ -1679,8 +2055,11 @@
       if (!f) return;
       const r = new FileReader();
       r.onload = () => {
-        const lines = String(r.result || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
-        if (app.modalFormat === "couplet" && lines.length >= 2) {
+        const raw = String(r.result || "");
+        const lines = raw.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+        if (app.modalFormat === "batch") {
+          $("wInputBatch").value = raw.trim();
+        } else if (app.modalFormat === "couplet" && lines.length >= 2) {
           $("wInputUpper").value = lines[0].replace(/^上联[:：]/, "");
           $("wInputLower").value = lines[1].replace(/^下联[:：]/, "");
           if (lines[2]) $("wInputBanner").value = lines[2].replace(/^横批[:：]/, "");
@@ -1758,10 +2137,15 @@
     });
     $("btnZoomDownload").addEventListener("click", () => {
       if (!app.zoomGlyphDataUrl) return;
-      const a = document.createElement("a");
-      a.href = app.zoomGlyphDataUrl;
-      a.download = app.zoomGlyphName || "单字.png";
-      a.click();
+      if (isWeChatOrMobile()) {
+        closeModal("zoomGlyphModal");
+        openSaveImageModal(app.zoomGlyphDataUrl, app.zoomGlyphName || "单字.png", "单字高清图（长按保存）");
+      } else {
+        const a = document.createElement("a");
+        a.href = app.zoomGlyphDataUrl;
+        a.download = app.zoomGlyphName || "单字.png";
+        a.click();
+      }
     });
 
     // Practice events
@@ -1842,7 +2226,11 @@
     });
     $("btnResetOverlay").addEventListener("click", () => {
       app.overlayCfg = { opacity: 72, scale: 100, x: 0, y: 0, rot: 0 };
-      $("ovOpacity").value = "72"; $("ovScale").value = "100"; $("ovX").value = "0"; $("ovY").value = "0"; $("ovRot").value = "0";
+      $("ovOpacity").value = "72";
+      $("ovScale").value = "100";
+      $("ovX").value = "0";
+      $("ovY").value = "0";
+      $("ovRot").value = "0";
       applyOverlayTransform();
     });
     $("btnClearOverlay").addEventListener("click", () => {
@@ -1911,10 +2299,10 @@
       });
     });
     $("btnRefreshIssues").addEventListener("click", async () => {
-      showToast("正在同步 GitHub 社团心愿墙…");
-      await fetchGithubIssues();
+      showToast("正在同步 GitHub 实时心愿墙…");
+      const ok = await fetchLiveGithubIssues();
       renderWishlistView();
-      showToast("已同步最新心愿");
+      if (ok) showToast("已同步最新 GitHub 公开心愿");
     });
     $("btnSubmitGithubWish").addEventListener("click", () => {
       const cat = $("wishCategory").value;
@@ -1949,16 +2337,31 @@
     });
   }
 
-  // ==================== BOOT ====================
+  // ==================== SERVICE WORKER & NON-BLOCKING BOOT ====================
+  function registerServiceWorker() {
+    if (
+      "serviceWorker" in navigator &&
+      (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")
+    ) {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    }
+  }
+
+  let eventsBound = false;
   async function boot() {
-    bindEvents();
+    if (!eventsBound) {
+      bindEvents();
+      registerServiceWorker();
+      eventsBound = true;
+    }
+    $("bootErrorBanner").classList.add("hidden");
+
     try {
-      await E.loadAllData();
+      await E.loadCoreBoot();
       app.works = S.loadWorks();
       app.customMap = S.loadCustomGlyphs();
       app.printSettings = S.loadPrintSettings(app.works);
 
-      // Check incoming cross-device share link (#share=...)
       const shared = S.tryDecodeShareHash();
       if (shared) {
         app.works.unshift(shared);
@@ -1975,22 +2378,19 @@
       $("editorWeightSelect").value = currentInkWeight();
       $("practiceWeightSelect").value = currentInkWeight();
 
-      // Async fetch live GitHub wishlist issues in background
-      fetchGithubIssues().then(() => {
-        if (app.activeTab === "wishlist") renderWishlistView();
-      });
-
-      $("bootOverlay").classList.add("hidden");
-
       const h = (window.location.hash || "").replace("#", "");
       if (["gallery", "search", "practice", "print", "wishlist"].includes(h)) {
-        switchTab(h);
+        await switchTab(h);
       } else {
         renderWorkList();
-        renderWorkStage();
+        await renderWorkStage();
       }
+
+      // Idle prefetch masterworks so Gallery / Random feels instant when tapped
+      setTimeout(() => { E.ensureMasterworks().catch(() => {}); }, 1600);
     } catch (err) {
-      $("bootOverlay").innerHTML = `<div class="boot-card"><h3>加载字库索引失败</h3><p>${escapeHtml(err.message)}</p></div>`;
+      $("bootErrorText").textContent = `基础字库索引加载失败：${err.message}`;
+      $("bootErrorBanner").classList.remove("hidden");
     }
   }
 

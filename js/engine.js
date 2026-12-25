@@ -1,10 +1,11 @@
 /**
- * MoYun Calligraphy Core Engine (100% Client-Side)
- * - Compact 138,500-glyph index & S<->T lookup
- * - Multi-mirror CDN loader (jsDelivr -> Fastly -> Raw GitHub)
- * - On-demand open-source WebFont loader (5 scripts)
- * - High-DPI crisp B&W canvas enhancer (auto-invert, Otsu clean, optical balance, smooth SDF ramp)
- * - Exact millimeter A4 layout planner + 300 DPI pure-JS PDF 1.4 generator
+ * MoYun Calligraphy Core Engine v2 (100% Client-Side, Sharded & Bounded)
+ * - Ultra-fast sharded boot (~50 KB gzip vs 520 KB monolithic)
+ * - Per-master shards (m0..m18) + 16 char-hash buckets (c0..cf) loaded on demand
+ * - 6-slot CDN concurrency queue + abortable timeout + fastest-mirror stickiness
+ * - Proper WebFont state machine (idle/loading/loaded/failed, retryable on failure)
+ * - Bounded LRU raw image & rendered caches + in-flight render deduplication
+ * - Crisp B&W SDF Canvas enhancer + Optical balance + 300 DPI Pure-JS PDF 1.4
  */
 
 window.MoYunEngine = (() => {
@@ -15,51 +16,175 @@ window.MoYunEngine = (() => {
     "https://raw.githubusercontent.com/neil-zt/calligraphy-community/master/",
   ];
 
-  // Prioritize China-friendly mirror first so WebFonts load rapidly without VPN
   const GOOGLE_FONT_MIRRORS = [
     "https://fonts.loli.net/css2?family=",
     "https://fonts.googleapis.com/css2?family=",
   ];
 
+  const MAX_CONCURRENT_CDN = 6;
+  const MAX_RAW_CACHE = 450;
+  const MAX_ENHANCED_CACHE = 800;
+
   let preferredMirrorIdx = 0;
+  let activeCdnJobs = 0;
+  const cdnQueue = [];
 
   const state = {
-    ready: false,
-    styles: [],       // array of 19 raw folder names
-    chars: {},        // char -> { "0": ["53284", ...], ... }
-    t2s: {},          // trad -> simp
-    s2t: {},          // simp -> trad
-    masters: [],      // array from masters.json
-    masterMap: {},    // id -> master obj
-    masterworks: [],  // array from masterworks.json
-    roadmap: [],      // array from roadmap.json
-    loadedFonts: new Set(),
-    loadingFonts: new Map(),
-    rawImgCache: new Map(),      // urlKey -> Promise<HTMLImageElement>
-    enhancedCache: new Map(),    // `${gid}|${size}|${weight}` -> dataURL
+    coreReady: false,
+    styles: [],
+    masters: [],
+    masterMap: {},
+    t2s: {},
+    s2t: {},
+    homographs: {},
+    masterworks: [],
+    masterworksLoaded: false,
+    roadmap: [],
+    roadmapLoaded: false,
+    // Sharded index storage
+    masterShards: new Map(),     // sid(string) -> { char: [codes] }
+    masterShardPromises: new Map(),
+    charBuckets: new Map(),      // hexBucket("0".."f") -> { char: { sid: [codes] } }
+    charBucketPromises: new Map(),
+    // WebFont state machine: idle | loading | loaded | failed
+    fontStatus: new Map(),
+    fontPromises: new Map(),
+    // Bounded caches & in-flight deduplication
+    rawImgCache: new Map(),      // relPath -> HTMLImageElement
+    rawImgInFlight: new Map(),   // relPath -> Promise<HTMLImageElement>
+    enhancedCache: new Map(),    // key -> dataURL
+    inFlightRenders: new Map(),  // key -> Promise<dataURL>
   };
 
-  async function loadAllData() {
-    if (state.ready) return state;
-    const [idx, s2t, masters, masterworks, roadmap] = await Promise.all([
-      fetch("./data/glyph-index.json").then((r) => r.json()),
-      fetch("./data/s2t.json").then((r) => r.json()),
-      fetch("./data/masters.json").then((r) => r.json()),
-      fetch("./data/masterworks.json").then((r) => r.json()),
-      fetch("./data/roadmap.json").then((r) => r.json()),
+  function lruSet(map, key, val, limit) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, val);
+    while (map.size > limit) {
+      const oldest = map.keys().next().value;
+      map.delete(oldest);
+    }
+  }
+
+  function lruGet(map, key) {
+    if (!map.has(key)) return undefined;
+    const v = map.get(key);
+    map.delete(key);
+    map.set(key, v);
+    return v;
+  }
+
+  async function fetchJson(url) {
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`加载失败 (${resp.status}): ${url}`);
+    return resp.json();
+  }
+
+  // ==================== Staged Sharded Data Loaders ====================
+  async function loadCoreBoot() {
+    if (state.coreReady) return state;
+    const [meta, masters, s2t, homographs] = await Promise.all([
+      fetchJson("./data/idx/meta.json"),
+      fetchJson("./data/masters.json"),
+      fetchJson("./data/s2t.json"),
+      fetchJson("./data/homographs.json").catch(() => ({})),
     ]);
-    state.styles = idx.styles || [];
-    state.chars = idx.c || {};
-    state.t2s = s2t.t2s || {};
-    state.s2t = s2t.s2t || {};
+    state.styles = meta.styles || [];
     state.masters = masters || [];
     state.masterMap = Object.fromEntries(state.masters.map((m) => [m.id, m]));
-    state.masterworks = masterworks || [];
-    state.roadmap = roadmap || [];
-    state.ready = true;
+    state.t2s = s2t.t2s || {};
+    state.s2t = s2t.s2t || {};
+    state.homographs = homographs || {};
+    state.coreReady = true;
     return state;
   }
 
+  async function ensureMasterShard(styleIndex) {
+    const sid = String(styleIndex);
+    if (state.masterShards.has(sid)) return state.masterShards.get(sid);
+    if (state.masterShardPromises.has(sid)) return state.masterShardPromises.get(sid);
+
+    const p = fetchJson(`./data/idx/m${sid}.json`)
+      .then((data) => {
+        state.masterShards.set(sid, data);
+        state.masterShardPromises.delete(sid);
+        return data;
+      })
+      .catch((err) => {
+        state.masterShardPromises.delete(sid);
+        throw err;
+      });
+    state.masterShardPromises.set(sid, p);
+    return p;
+  }
+
+  function charBucketKey(ch) {
+    return (ch.codePointAt(0) & 0x0f).toString(16);
+  }
+
+  async function ensureCharBucket(ch) {
+    const keys = lookupKeys(ch);
+    const bkeys = [...new Set(keys.map(charBucketKey))];
+    await Promise.all(
+      bkeys.map((bk) => {
+        if (state.charBuckets.has(bk)) return Promise.resolve(state.charBuckets.get(bk));
+        if (state.charBucketPromises.has(bk)) return state.charBucketPromises.get(bk);
+        const p = fetchJson(`./data/idx/c${bk}.json`)
+          .then((data) => {
+            state.charBuckets.set(bk, data);
+            state.charBucketPromises.delete(bk);
+            return data;
+          })
+          .catch((err) => {
+            state.charBucketPromises.delete(bk);
+            throw err;
+          });
+        state.charBucketPromises.set(bk, p);
+        return p;
+      })
+    );
+  }
+
+  async function ensureWorkShards(work) {
+    if (!work) return;
+    const m = getMasterById(work.masterId || "ds:0");
+    const tasks = [];
+    if (m.sourceType === "authentic") {
+      tasks.push(ensureMasterShard(m.styleIndex));
+    }
+    // Also preload first 2 lineage shards so fallback chars resolve instantaneously
+    for (const lid of (m.lineage || []).slice(0, 2)) {
+      const lm = state.masterMap[lid];
+      if (lm && lm.sourceType === "authentic") {
+        tasks.push(ensureMasterShard(lm.styleIndex));
+      }
+    }
+    await Promise.all(tasks);
+  }
+
+  async function ensureMasterworks() {
+    if (state.masterworksLoaded) return state.masterworks;
+    state.masterworks = await fetchJson("./data/masterworks.json");
+    state.masterworksLoaded = true;
+    return state.masterworks;
+  }
+
+  async function ensureRoadmap() {
+    if (state.roadmapLoaded) return state.roadmap;
+    state.roadmap = await fetchJson("./data/roadmap.json");
+    state.roadmapLoaded = true;
+    return state.roadmap;
+  }
+
+  async function loadIssuesSnapshot() {
+    try {
+      const snap = await fetchJson("./data/issues-snapshot.json");
+      return snap;
+    } catch (_) {
+      return { updatedAt: null, issues: [] };
+    }
+  }
+
+  // ==================== Character & Variant Lookups ====================
   function toSimp(ch) {
     return state.t2s[ch] || ch;
   }
@@ -76,27 +201,34 @@ window.MoYunEngine = (() => {
     return out;
   }
 
+  function getHomographTip(ch) {
+    for (const k of lookupKeys(ch)) {
+      if (state.homographs[k]) return state.homographs[k];
+    }
+    return null;
+  }
+
   function decodeFileName(code) {
     return code.includes(".") ? code : `${code}.gif`;
   }
 
-  /**
-   * Glyph ID conventions:
-   * - Authentic dataset: `ds:<styleIndex>|<indexChar>|<encodedFile>` (e.g. `ds:0|吉|53284`)
-   * - Open WebFont:      `wf:<masterIdShort>|<renderChar>` (e.g. `wf:dongpo_xingkai|吉`)
-   * - System Fallback:   `sys:<fontKind>|<renderChar>` (e.g. `sys:kai|線`)
-   * - Custom Upload:     `custom:<customId>` (resolved from store custom map)
-   */
   function getMasterById(id) {
     return state.masterMap[id] || state.masters[0];
   }
 
-  function getAuthenticVariants(ch, styleIndex) {
+  function lookupFilesFromLoadedShards(ch, styleIndex) {
     const sid = String(styleIndex);
     const out = [];
     const seen = new Set();
+
+    // Check per-master shard first, then char-hash bucket if loaded
+    const mShard = state.masterShards.get(sid);
     for (const k of lookupKeys(ch)) {
-      const fns = state.chars[k]?.[sid];
+      let fns = mShard?.[k];
+      if (!fns) {
+        const bk = charBucketKey(k);
+        fns = state.charBuckets.get(bk)?.[k]?.[sid];
+      }
       if (!fns) continue;
       for (const code of fns) {
         const gid = `ds:${sid}|${k}|${code}`;
@@ -126,9 +258,8 @@ window.MoYunEngine = (() => {
     const webfontList = [];
     const sysFallbackList = [];
 
-    // 1. Primary master
     if (primary.sourceType === "authentic") {
-      primaryList.push(...getAuthenticVariants(ch, primary.styleIndex));
+      primaryList.push(...lookupFilesFromLoadedShards(ch, primary.styleIndex));
     } else if (primary.sourceType === "webfont") {
       const rch = primary.preferTrad ? toTrad(ch) : toSimp(ch);
       primaryList.push({
@@ -142,29 +273,24 @@ window.MoYunEngine = (() => {
       });
     }
 
-    // 2. Lineage companions (authentic)
     const lineageIds = new Set(primary.lineage || []);
     lineageIds.delete(primary.id);
     for (const lid of lineageIds) {
       const m = state.masterMap[lid];
       if (m && m.sourceType === "authentic") {
-        lineageList.push(...getAuthenticVariants(ch, m.styleIndex));
+        lineageList.push(...lookupFilesFromLoadedShards(ch, m.styleIndex));
       }
     }
 
-    // 3. Remaining authentic masters
     for (const m of state.masters) {
       if (m.sourceType !== "authentic") continue;
       if (m.id === primary.id || lineageIds.has(m.id)) continue;
-      otherAuthentic.push(...getAuthenticVariants(ch, m.styleIndex));
+      otherAuthentic.push(...lookupFilesFromLoadedShards(ch, m.styleIndex));
     }
 
-    // 4. Open-source 5-script WebFonts
     for (const m of state.masters) {
       if (m.sourceType !== "webfont") continue;
-      const trad = toTrad(ch);
-      const simp = toSimp(ch);
-      const rch = m.preferTrad ? trad : simp;
+      const rch = m.preferTrad ? toTrad(ch) : toSimp(ch);
       webfontList.push({
         id: `${m.id}|${rch}`,
         kind: "wf",
@@ -176,7 +302,6 @@ window.MoYunEngine = (() => {
       });
     }
 
-    // 5. System Kai / Xingkai fallback (guaranteed offline)
     const trad = toTrad(ch);
     const simp = toSimp(ch);
     if (trad !== simp) {
@@ -184,7 +309,6 @@ window.MoYunEngine = (() => {
     }
     sysFallbackList.push({ id: `sys:kai|${simp}`, kind: "sys", label: `系统楷体(${trad !== simp ? "简·" : ""}补齐)`, shortLabel: "楷体补齐", char: simp });
 
-    // 6. Custom user uploads matching this char
     const customs = (customList || []).filter((x) => lookupKeys(ch).includes(x.char));
 
     return {
@@ -237,12 +361,17 @@ window.MoYunEngine = (() => {
     return { cls: "font", label: "字形", fullLabel: "字形" };
   }
 
-  // ==================== On-Demand WebFont Loader ====================
-  async function ensureWebFont(masterId) {
+  // ==================== WebFont State Machine (Retryable, Never Falsely Loaded) ====================
+  async function ensureWebFont(masterId, onNotify = null) {
     const m = state.masterMap[masterId];
     if (!m || m.sourceType !== "webfont") return true;
-    if (state.loadedFonts.has(masterId)) return true;
-    if (state.loadingFonts.has(masterId)) return state.loadingFonts.get(masterId);
+    if (state.fontStatus.get(masterId) === "loaded") return true;
+    if (state.fontPromises.has(masterId)) return state.fontPromises.get(masterId);
+
+    state.fontStatus.set(masterId, "loading");
+    if (onNotify && m.fontUrl && m.fontUrl.includes("Dongpo")) {
+      onNotify(`正在加载「${m.label}」字库（约 7MB，首次加载后将自动缓存）…`);
+    }
 
     const p = (async () => {
       try {
@@ -250,13 +379,17 @@ window.MoYunEngine = (() => {
           const mirrors = [
             m.fontUrl,
             m.fontUrl.replace("cdn.jsdelivr.net", "fastly.jsdelivr.net"),
+            m.fontUrl.replace("cdn.jsdelivr.net", "gcore.jsdelivr.net"),
           ];
           for (const url of mirrors) {
             try {
               const face = new FontFace(m.fontFamily, `url(${url})`);
-              const loaded = await face.load();
+              const loaded = await Promise.race([
+                face.load(),
+                new Promise((_, rej) => setTimeout(() => rej(new Error("font timeout")), 15000)),
+              ]);
               document.fonts.add(loaded);
-              state.loadedFonts.add(masterId);
+              state.fontStatus.set(masterId, "loaded");
               return true;
             } catch (_) {}
           }
@@ -264,44 +397,79 @@ window.MoYunEngine = (() => {
           for (const base of GOOGLE_FONT_MIRRORS) {
             try {
               const href = `${base}${m.googleFont}&display=swap`;
-              if (!document.querySelector(`link[data-gf="${m.googleFont}"]`)) {
-                const link = document.createElement("link");
-                link.rel = "stylesheet";
-                link.href = href;
-                link.dataset.gf = m.googleFont;
-                document.head.appendChild(link);
-              }
-              await Promise.race([
-                document.fonts.load(`48px "${m.fontFamily}"`),
-                new Promise((res) => setTimeout(res, 4500)),
+              const existing = document.querySelector(`link[data-gf="${m.googleFont}"]`);
+              if (existing) existing.remove();
+              const link = document.createElement("link");
+              link.rel = "stylesheet";
+              link.href = href;
+              link.dataset.gf = m.googleFont;
+              document.head.appendChild(link);
+
+              const ok = await Promise.race([
+                document.fonts.load(`48px "${m.fontFamily}"`).then((faces) => faces.length > 0),
+                new Promise((res) => setTimeout(() => res(false), 5000)),
               ]);
-              state.loadedFonts.add(masterId);
-              return true;
+              if (ok || document.fonts.check(`48px "${m.fontFamily}"`)) {
+                state.fontStatus.set(masterId, "loaded");
+                return true;
+              }
             } catch (_) {}
           }
         }
-      } catch (_) {}
-      return false;
+        state.fontStatus.set(masterId, "failed");
+        return false;
+      } finally {
+        // Always release in-flight lock so subsequent attempts can retry cleanly
+        state.fontPromises.delete(masterId);
+      }
     })();
 
-    state.loadingFonts.set(masterId, p);
+    state.fontPromises.set(masterId, p);
     return p;
   }
 
-  // ==================== Multi-Mirror Image Loader ====================
-  function loadImageUrl(url, timeoutMs = 6500) {
+  // ==================== Bounded Concurrency CDN Queue + Abortable Timeout ====================
+  function enqueueCdnTask(fn) {
+    return new Promise((resolve, reject) => {
+      const run = () => {
+        activeCdnJobs++;
+        fn()
+          .then(resolve, reject)
+          .finally(() => {
+            activeCdnJobs--;
+            if (cdnQueue.length > 0) {
+              const next = cdnQueue.shift();
+              next();
+            }
+          });
+      };
+      if (activeCdnJobs < MAX_CONCURRENT_CDN) run();
+      else cdnQueue.push(run);
+    });
+  }
+
+  function loadImageUrl(url, timeoutMs = 4500) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = "anonymous";
-      const timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
-      img.onload = () => {
+      let done = false;
+      const finish = (err, res) => {
+        if (done) return;
+        done = true;
         clearTimeout(timer);
-        resolve(img);
+        img.onload = null;
+        img.onerror = null;
+        if (err) {
+          // Actively cancel underlying image fetch on timeout
+          try { img.src = ""; } catch (_) {}
+          reject(err);
+        } else {
+          resolve(res);
+        }
       };
-      img.onerror = () => {
-        clearTimeout(timer);
-        reject(new Error("load error"));
-      };
+      const timer = setTimeout(() => finish(new Error("timeout")), timeoutMs);
+      img.onload = () => finish(null, img);
+      img.onerror = () => finish(new Error("load error"));
       img.src = url;
     });
   }
@@ -310,26 +478,32 @@ window.MoYunEngine = (() => {
     const styleName = state.styles[Number(styleIdx)];
     const fn = decodeFileName(encodedFile);
     const relPath = `${encodeURIComponent(styleName)}/${encodeURIComponent(idxChar)}/${encodeURIComponent(fn)}`;
-    if (state.rawImgCache.has(relPath)) return state.rawImgCache.get(relPath);
 
-    const p = (async () => {
+    const cached = lruGet(state.rawImgCache, relPath);
+    if (cached) return Promise.resolve(cached);
+    if (state.rawImgInFlight.has(relPath)) return state.rawImgInFlight.get(relPath);
+
+    const p = enqueueCdnTask(async () => {
       let lastErr;
-      // Try preferred fastest mirror first, then cycle through remaining mirrors
-      for (let step = 0; step < CDN_MIRRORS.length; step++) {
+      // Try at most 3 mirrors (preferred fastest first) with short timeout so worst-case fallback is quick
+      const maxTries = Math.min(3, CDN_MIRRORS.length);
+      for (let step = 0; step < maxTries; step++) {
         const idx = (preferredMirrorIdx + step) % CDN_MIRRORS.length;
         try {
-          const img = await loadImageUrl(CDN_MIRRORS[idx] + relPath, 6000);
+          const img = await loadImageUrl(CDN_MIRRORS[idx] + relPath, 4200);
           preferredMirrorIdx = idx;
+          lruSet(state.rawImgCache, relPath, img, MAX_RAW_CACHE);
           return img;
         } catch (e) {
           lastErr = e;
         }
       }
-      state.rawImgCache.delete(relPath);
       throw lastErr || new Error("CDN load failed");
-    })();
+    }).finally(() => {
+      state.rawImgInFlight.delete(relPath);
+    });
 
-    state.rawImgCache.set(relPath, p);
+    state.rawImgInFlight.set(relPath, p);
     return p;
   }
 
@@ -362,7 +536,6 @@ window.MoYunEngine = (() => {
     const w = img.naturalWidth || img.width || 128;
     const h = img.naturalHeight || img.height || 128;
 
-    // 1. Composite onto pure white canvas & extract grayscale
     const rawC = document.createElement("canvas");
     rawC.width = w;
     rawC.height = h;
@@ -370,8 +543,7 @@ window.MoYunEngine = (() => {
     rctx.fillStyle = "#ffffff";
     rctx.fillRect(0, 0, w, h);
     rctx.drawImage(img, 0, 0, w, h);
-    const idata = rctx.getImageData(0, 0, w, h);
-    const px = idata.data;
+    const px = rctx.getImageData(0, 0, w, h).data;
     const gray = new Uint8Array(w * h);
     let minV = 255, maxV = 0;
 
@@ -382,7 +554,6 @@ window.MoYunEngine = (() => {
       if (g > maxV) maxV = g;
     }
 
-    // 2. Auto-detect white-on-black stone rubbings from border pixels
     let darkBorder = 0, borderTotal = 0;
     for (let x = 0; x < w; x++) {
       if (gray[x] < 128) darkBorder++;
@@ -401,7 +572,6 @@ window.MoYunEngine = (() => {
       maxV = 255 - oldMin;
     }
 
-    // 3. Normalize paper background
     if (isCustom) {
       const otsu = computeOtsu(gray);
       const low = Math.max(0, otsu - 30);
@@ -417,7 +587,6 @@ window.MoYunEngine = (() => {
       }
     }
 
-    // 4. Find tight ink bbox & optical ink density
     let x1 = w, y1 = h, x2 = 0, y2 = 0, inkCount = 0;
     for (let y = 0; y < h; y++) {
       const row = y * w;
@@ -442,13 +611,9 @@ window.MoYunEngine = (() => {
     const inkDensity = inkCount / Math.max(1, cw * ch);
 
     let fillRatio = 0.80;
-    if (maxDim > 0 && minDim / maxDim < 0.24) {
-      fillRatio = 0.72;
-    } else if (inkDensity > 0.42) {
-      fillRatio = Math.max(0.68, 0.80 - (inkDensity - 0.42) * 0.60);
-    }
+    if (maxDim > 0 && minDim / maxDim < 0.24) fillRatio = 0.72;
+    else if (inkDensity > 0.42) fillRatio = Math.max(0.68, 0.80 - (inkDensity - 0.42) * 0.60);
 
-    // Write normalized grayscale back to cropped square canvas
     const side = Math.max(16, Math.round(maxDim / fillRatio));
     const sqC = document.createElement("canvas");
     sqC.width = side;
@@ -475,7 +640,6 @@ window.MoYunEngine = (() => {
     cctx.putImageData(cimg, 0, 0);
     sctx.drawImage(cropC, Math.floor((side - cw) / 2), Math.floor((side - ch) / 2));
 
-    // 5. Smooth upscale + Gaussian blur + steep anti-aliased ink ramp
     const outC = document.createElement("canvas");
     outC.width = targetSize;
     outC.height = targetSize;
@@ -507,6 +671,9 @@ window.MoYunEngine = (() => {
       op[i + 3] = 255;
     }
     octx.putImageData(odata, 0, 0);
+
+    // Release scratch canvases promptly
+    rawC.width = 0; sqC.width = 0; cropC.width = 0;
     return outC;
   }
 
@@ -526,7 +693,6 @@ window.MoYunEngine = (() => {
     ctx.textBaseline = "middle";
     ctx.fillText(ch, targetSize / 2, targetSize / 2 + fontPx * 0.04);
 
-    // Check ink pixels & re-center optically
     const d = ctx.getImageData(0, 0, targetSize, targetSize).data;
     let x1 = targetSize, y1 = targetSize, x2 = 0, y2 = 0, ink = 0;
     for (let y = 0; y < targetSize; y++) {
@@ -540,9 +706,11 @@ window.MoYunEngine = (() => {
         }
       }
     }
-    if (ink < 16) return null; // glyph missing in font!
+    if (ink < 16) {
+      outC.width = 0;
+      return null;
+    }
 
-    // Center tightly at ~78% cell size
     const cw = x2 - x1 + 1;
     const chH = y2 - y1 + 1;
     const maxDim = Math.max(cw, chH);
@@ -559,10 +727,11 @@ window.MoYunEngine = (() => {
     fctx.imageSmoothingEnabled = true;
     fctx.imageSmoothingQuality = "high";
     fctx.drawImage(outC, x1, y1, cw, chH, Math.floor((targetSize - dw) / 2), Math.floor((targetSize - dh) / 2), dw, dh);
+    outC.width = 0;
     return finC;
   }
 
-  async function renderGlyphToCanvas(gid, targetSize = 240, weight = "normal", customStoreMap = {}) {
+  async function renderGlyphToCanvas(gid, targetSize = 200, weight = "normal", customStoreMap = {}, onNotify = null) {
     if (!gid) {
       return renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', "字", targetSize, weight);
     }
@@ -573,14 +742,16 @@ window.MoYunEngine = (() => {
         const img = await loadAuthenticImage(sid, idxChar, code);
         return enhanceImageToCanvas(img, targetSize, weight, false);
       } catch (_) {
-        return renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', idxChar || "字", targetSize, weight);
+        const fb = renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', idxChar || "字", targetSize, weight);
+        if (fb) fb._isFallback = true;
+        return fb;
       }
     }
 
     if (gid.startsWith("custom:")) {
       const dataUrl = customStoreMap[gid]?.dataUrl;
       if (dataUrl) {
-        const img = await loadImageUrl(dataUrl);
+        const img = await loadImageUrl(dataUrl, 8000);
         return enhanceImageToCanvas(img, targetSize, weight, true);
       }
     }
@@ -589,12 +760,14 @@ window.MoYunEngine = (() => {
       const [mid, ch] = gid.split("|");
       const m = state.masterMap[mid];
       if (m) {
-        await ensureWebFont(mid);
-        const c = renderFontToCanvas(`"${m.fontFamily}"`, ch, targetSize, weight);
-        if (c) return c;
-        // Fallback if character missing in specialized seal font
-        const fallback = renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', ch, targetSize, weight);
-        if (fallback) return fallback;
+        const ok = await ensureWebFont(mid, onNotify);
+        if (ok) {
+          const c = renderFontToCanvas(`"${m.fontFamily}"`, ch, targetSize, weight);
+          if (c) return c;
+        }
+        const fb = renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', ch, targetSize, weight);
+        if (fb) fb._isFallback = true;
+        return fb;
       }
     }
 
@@ -609,24 +782,33 @@ window.MoYunEngine = (() => {
     return renderFontToCanvas('"KaiTi","STKaiti",serif', gid.slice(0, 1) || "字", targetSize, weight);
   }
 
-  async function renderGlyphDataUrl(gid, size = 240, weight = "normal", customStoreMap = {}) {
+  function renderGlyphDataUrl(gid, size = 200, weight = "normal", customStoreMap = {}, onNotify = null) {
     const key = `${gid}|${size}|${weight}`;
-    if (!gid.startsWith("custom:") && state.enhancedCache.has(key)) {
-      return state.enhancedCache.get(key);
-    }
-    const canvas = await renderGlyphToCanvas(gid, size, weight, customStoreMap);
-    const url = canvas.toDataURL("image/png");
     if (!gid.startsWith("custom:")) {
-      if (state.enhancedCache.size > 900) {
-        const firstKey = state.enhancedCache.keys().next().value;
-        state.enhancedCache.delete(firstKey);
-      }
-      state.enhancedCache.set(key, url);
+      const hit = lruGet(state.enhancedCache, key);
+      if (hit) return Promise.resolve({ url: hit, fallback: false });
+      if (state.inFlightRenders.has(key)) return state.inFlightRenders.get(key);
     }
-    return url;
+
+    const p = (async () => {
+      const canvas = await renderGlyphToCanvas(gid, size, weight, customStoreMap, onNotify);
+      const isFallback = Boolean(canvas?._isFallback);
+      const url = canvas.toDataURL("image/png");
+      canvas.width = 0;
+      canvas.height = 0;
+      if (!gid.startsWith("custom:") && !isFallback) {
+        lruSet(state.enhancedCache, key, url, MAX_ENHANCED_CACHE);
+      }
+      return { url, fallback: isFallback };
+    })().finally(() => {
+      state.inFlightRenders.delete(key);
+    });
+
+    if (!gid.startsWith("custom:")) state.inFlightRenders.set(key, p);
+    return p;
   }
 
-  // ==================== Exact Millimeter A4 Layout & 300 DPI PDF 1.4 ====================
+  // ==================== Work Slots, A4 Print & 300 DPI PDF ====================
   function extractWorkSlots(work, customList = []) {
     const slots = [];
     const masterId = work.masterId || "ds:0";
@@ -635,10 +817,10 @@ window.MoYunEngine = (() => {
 
     const addPart = (part, partName, text) => {
       const clean = (text || "").replace(/\s+/g, "");
+      const arr = [...clean];
       let pos = 0;
-      for (let i = 0; i < [...clean].length; i++) {
-        const ch = [...clean][i];
-        // Skip common punctuation for calligraphy brush practice
+      for (let i = 0; i < arr.length; i++) {
+        const ch = arr[i];
         if (/[，。、；：！？“”‘’（）《》【】—…,.!?;:()\[\]]/.test(ch)) continue;
         pos++;
         const occ = charCounts[ch] || 0;
@@ -680,6 +862,7 @@ window.MoYunEngine = (() => {
       grid_style: "mi",
       pack_mode: "per_work",
       ink_weight: "normal",
+      ink_mode: "black",
       show_labels: true,
       selected_work_ids: works.map((w) => w.id),
       ...printSettings,
@@ -697,17 +880,11 @@ window.MoYunEngine = (() => {
 
     const pFit = fit(210, 297);
     const lFit = fit(297, 210);
-    let chosen;
-    let resolvedOrient;
-    if (ps.orientation === "portrait") {
-      chosen = pFit; resolvedOrient = "portrait";
-    } else if (ps.orientation === "landscape") {
-      chosen = lFit; resolvedOrient = "landscape";
-    } else if (lFit.cap > pFit.cap) {
-      chosen = lFit; resolvedOrient = "landscape";
-    } else {
-      chosen = pFit; resolvedOrient = "portrait";
-    }
+    let chosen, resolvedOrient;
+    if (ps.orientation === "portrait") { chosen = pFit; resolvedOrient = "portrait"; }
+    else if (ps.orientation === "landscape") { chosen = lFit; resolvedOrient = "landscape"; }
+    else if (lFit.cap > pFit.cap) { chosen = lFit; resolvedOrient = "landscape"; }
+    else { chosen = pFit; resolvedOrient = "portrait"; }
 
     const effCellMm = Math.min(cellMm, Math.min(chosen.pw - 2 * marginMm, chosen.ph - 2 * marginMm));
     const selSet = new Set(ps.selected_work_ids || works.map((w) => w.id));
@@ -800,16 +977,12 @@ window.MoYunEngine = (() => {
       ctx.setLineDash([dash, dash * 0.85]);
       ctx.beginPath();
       if (style === "tian" || style === "mi") {
-        ctx.moveTo(x0 + side / 2, y0);
-        ctx.lineTo(x0 + side / 2, y0 + side);
-        ctx.moveTo(x0, y0 + side / 2);
-        ctx.lineTo(x0 + side, y0 + side / 2);
+        ctx.moveTo(x0 + side / 2, y0); ctx.lineTo(x0 + side / 2, y0 + side);
+        ctx.moveTo(x0, y0 + side / 2); ctx.lineTo(x0 + side, y0 + side / 2);
       }
       if (style === "mi") {
-        ctx.moveTo(x0, y0);
-        ctx.lineTo(x0 + side, y0 + side);
-        ctx.moveTo(x0 + side, y0);
-        ctx.lineTo(x0, y0 + side);
+        ctx.moveTo(x0, y0); ctx.lineTo(x0 + side, y0 + side);
+        ctx.moveTo(x0 + side, y0); ctx.lineTo(x0, y0 + side);
       } else if (style === "jiu") {
         for (const k of [1, 2]) {
           const d = (side * k) / 3;
@@ -817,9 +990,7 @@ window.MoYunEngine = (() => {
           ctx.moveTo(x0, y0 + d); ctx.lineTo(x0 + side, y0 + d);
         }
       } else if (style === "hui") {
-        // 回宫格: inner golden rectangle ~56% width x 72% height + subtle center cross
-        const iw = side * 0.56;
-        const ih = side * 0.72;
+        const iw = side * 0.56, ih = side * 0.72;
         ctx.strokeRect(x0 + (side - iw) / 2, y0 + (side - ih) / 2, iw, ih);
         ctx.moveTo(x0 + side / 2, y0); ctx.lineTo(x0 + side / 2, y0 + side);
         ctx.moveTo(x0, y0 + side / 2); ctx.lineTo(x0 + side, y0 + side / 2);
@@ -839,40 +1010,34 @@ window.MoYunEngine = (() => {
     const id = ctx.getImageData(0, 0, c.width, c.height);
     const d = id.data;
     if (inkMode === "trace_gray") {
-      // 30% soft gray for ink-saving tracing copybook
       for (let i = 0; i < d.length; i += 4) {
-        const ink = 255 - d[i];
-        const v = Math.round(255 - ink * 0.30);
+        const v = Math.round(255 - (255 - d[i]) * 0.30);
         d[i] = v; d[i + 1] = v; d[i + 2] = v;
       }
     } else if (inkMode === "trace_red") {
-      // Traditional cinnabar red tracing copybook
       for (let i = 0; i < d.length; i += 4) {
         const t = (255 - d[i]) / 255;
-        d[i] = Math.round(255 - t * (255 - 218));
-        d[i + 1] = Math.round(255 - t * (255 - 120));
-        d[i + 2] = Math.round(255 - t * (255 - 110));
+        d[i] = Math.round(255 - t * 37);
+        d[i + 1] = Math.round(255 - t * 135);
+        d[i + 2] = Math.round(255 - t * 145);
       }
     } else if (inkMode === "overlay_red") {
-      // Transparent background + vivid vermilion red strokes for photo overlay alignment
       for (let i = 0; i < d.length; i += 4) {
         const ink = 255 - d[i];
-        d[i] = 217;
-        d[i + 1] = 48;
-        d[i + 2] = 37;
-        d[i + 3] = ink;
+        d[i] = 217; d[i + 1] = 48; d[i + 2] = 37; d[i + 3] = ink;
       }
     }
     ctx.putImageData(id, 0, 0);
     return c;
   }
 
-  /** Convert a user-taken photo of their handwriting into transparent red strokes for overlay comparison */
   async function extractUserPhotoOverlay(dataUrl, size = 600) {
-    const img = await loadImageUrl(dataUrl);
+    const img = await loadImageUrl(dataUrl, 10000);
     const bw = enhanceImageToCanvas(img, size, "normal", true);
     const red = tintGlyphCanvas(bw, "overlay_red");
-    return red.toDataURL("image/png");
+    const out = red.toDataURL("image/png");
+    bw.width = 0; red.width = 0;
+    return out;
   }
 
   async function renderA4PageCanvas(plan, pageIdx, dpi = 300, customStoreMap = {}) {
@@ -906,7 +1071,9 @@ window.MoYunEngine = (() => {
     const renderedGlyphs = await Promise.all(
       items.map(async (it) => {
         const raw = await renderGlyphToCanvas(it.gid, cellPx, s.ink_weight, customStoreMap);
-        return tintGlyphCanvas(raw, inkMode);
+        const tinted = tintGlyphCanvas(raw, inkMode);
+        if (tinted !== raw) raw.width = 0;
+        return tinted;
       })
     );
 
@@ -920,12 +1087,11 @@ window.MoYunEngine = (() => {
       const y0 = oy + r * (cellPx + gapPx);
 
       drawGuide(ctx, x0, y0, cellPx, s.grid_style, dpi);
-
-      // Multiply blend keeps gray guide lines cleanly behind pure white background of glyph
       ctx.save();
       ctx.globalCompositeOperation = "multiply";
       ctx.drawImage(renderedGlyphs[i], x0, y0, cellPx, cellPx);
       ctx.restore();
+      renderedGlyphs[i].width = 0;
 
       if (s.show_labels) {
         ctx.save();
@@ -938,7 +1104,6 @@ window.MoYunEngine = (() => {
       }
     });
 
-    // Bottom centered footer
     const footPx = Math.max(10, Math.round(dpi * 0.082));
     const footTxt = `第 ${pageIdx + 1} / ${plan.total_pages} 页 · 每格 ${(s.cell_mm / 10).toFixed(1)}×${(s.cell_mm / 10).toFixed(1)} cm · 打印请选100%实际大小`;
     ctx.save();
@@ -953,20 +1118,13 @@ window.MoYunEngine = (() => {
     return canvas;
   }
 
-  /**
-   * Zero-dependency Pure-JS PDF 1.4 Generator wrapping 300 DPI JPEG A4 pages
-   * Exact physical dimensions: 210x297mm = 595.28 x 841.89 pt
-   */
   async function exportA4PdfBlob(plan, customStoreMap = {}, onProgress = null) {
     const encoder = new TextEncoder();
     const parts = [];
     const offsets = [0];
     let byteLen = 0;
 
-    const pushBytes = (u8) => {
-      parts.push(u8);
-      byteLen += u8.length;
-    };
+    const pushBytes = (u8) => { parts.push(u8); byteLen += u8.length; };
     const pushStr = (s) => pushBytes(encoder.encode(s));
 
     const addObj = (id, bodyStr, binaryStream = null) => {
@@ -981,13 +1139,10 @@ window.MoYunEngine = (() => {
     };
 
     pushStr("%PDF-1.4\n%\xFF\xFF\xFF\xFF\n");
-
     const n = plan.total_pages;
     const isLand = plan.settings.orientation === "landscape";
     const ptW = isLand ? 841.89 : 595.28;
     const ptH = isLand ? 595.28 : 841.89;
-
-    // Objects: 1=Catalog, 2=Pages, per page i: (3+3i)=Page, (4+3i)=Contents, (5+3i)=Image
     const pageIds = [];
     for (let i = 0; i < n; i++) pageIds.push(3 + 3 * i);
 
@@ -997,18 +1152,14 @@ window.MoYunEngine = (() => {
     for (let i = 0; i < n; i++) {
       if (onProgress) onProgress(i + 1, n);
       const canvas = await renderA4PageCanvas(plan, i, 300, customStoreMap);
-      const cw = canvas.width;
-      const ch = canvas.height;
+      const cw = canvas.width, ch = canvas.height;
       const jpgBlob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
-      // Immediately release mobile Safari / iPad GPU canvas memory!
-      canvas.width = 0;
-      canvas.height = 0;
+      canvas.width = 0; canvas.height = 0;
       const jpgU8 = new Uint8Array(await jpgBlob.arrayBuffer());
 
       const pageObjId = 3 + 3 * i;
       const contentObjId = 4 + 3 * i;
       const imgObjId = 5 + 3 * i;
-
       const contentStr = `q\n${ptW.toFixed(2)} 0 0 ${ptH.toFixed(2)} 0 0 cm\n/Im0 Do\nQ\n`;
       addObj(
         pageObjId,
@@ -1034,10 +1185,17 @@ window.MoYunEngine = (() => {
 
   return {
     state,
-    loadAllData,
+    loadCoreBoot,
+    ensureMasterShard,
+    ensureCharBucket,
+    ensureWorkShards,
+    ensureMasterworks,
+    ensureRoadmap,
+    loadIssuesSnapshot,
     toSimp,
     toTrad,
     lookupKeys,
+    getHomographTip,
     getMasterById,
     getAllVariantsForChar,
     pickDefaultGlyph,

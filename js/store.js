@@ -1,5 +1,5 @@
 /**
- * MoYun Calligraphy Store & Cross-Device Sync (100% Client-Side localStorage)
+ * MoYun Calligraphy Store v2 (Honest Error Reporting, Custom Glyph Packaging, Batch Couplet Parser)
  */
 
 window.MoYunStore = (() => {
@@ -11,6 +11,7 @@ window.MoYunStore = (() => {
   const KEY_CUSTOM = "moyun_custom_v1";
   const KEY_WISHES = "moyun_local_wishes_v1";
   const KEY_VOTES = "moyun_roadmap_votes_v1";
+  const KEY_ISSUES_CACHE = "moyun_issues_cache_v1";
 
   const DEFAULT_WORKS = [
     {
@@ -56,7 +57,7 @@ window.MoYunStore = (() => {
     grid_style: "mi",
     pack_mode: "per_work",
     ink_weight: "normal",
-    ink_mode: "black", // black | trace_gray | trace_red
+    ink_mode: "black",
     show_labels: true,
     selected_work_ids: null,
   };
@@ -108,12 +109,32 @@ window.MoYunStore = (() => {
     return safeParse(KEY_CUSTOM, {});
   }
 
+  /** Honest storage result: never silently claims saved when localStorage quota is exceeded */
   function saveCustomGlyph(char, dataUrl) {
     const map = loadCustomGlyphs();
     const id = `custom:${Date.now().toString(36)}`;
-    map[id] = { id, char, label: "自定义传图", dataUrl, createdAt: Date.now() };
-    safeWrite(KEY_CUSTOM, map);
-    return map[id];
+    const item = { id, char, label: "自定义传图", dataUrl, createdAt: Date.now() };
+    map[id] = item;
+    if (!safeWrite(KEY_CUSTOM, map)) {
+      return { ok: false, error: "浏览器本地存储空间已满，请先导出备份或清理旧缓存后重试" };
+    }
+    return { ok: true, item };
+  }
+
+  function mergeCustomGlyphs(incomingMap) {
+    if (!incomingMap || typeof incomingMap !== "object") return { ok: true, count: 0 };
+    const map = loadCustomGlyphs();
+    let count = 0;
+    for (const [k, v] of Object.entries(incomingMap)) {
+      if (k.startsWith("custom:") && v && v.dataUrl && !map[k]) {
+        map[k] = v;
+        count++;
+      }
+    }
+    if (count > 0 && !safeWrite(KEY_CUSTOM, map)) {
+      return { ok: false, count: 0 };
+    }
+    return { ok: true, count };
   }
 
   function loadLocalWishes() {
@@ -136,8 +157,26 @@ window.MoYunStore = (() => {
     return s.has(id);
   }
 
-  // ==================== Cross-Device Compact Share URL ====================
+  function loadCachedLiveIssues(ttlMs = 15 * 60 * 1000) {
+    const obj = safeParse(KEY_ISSUES_CACHE, null);
+    if (!obj || !Array.isArray(obj.issues)) return null;
+    if (Date.now() - (obj.ts || 0) > ttlMs) return null;
+    return obj.issues;
+  }
+
+  function saveCachedLiveIssues(issues) {
+    safeWrite(KEY_ISSUES_CACHE, { ts: Date.now(), issues });
+  }
+
+  // ==================== Cross-Device Share URL & Custom Glyph Warning ====================
   function encodeShareWork(work) {
+    const sels = work.selections || {};
+    let customCount = 0;
+    const cleanSels = {};
+    for (const [k, v] of Object.entries(sels)) {
+      if (String(v).startsWith("custom:")) customCount++;
+      else cleanSels[k] = v;
+    }
     const compact = {
       t: work.title || "",
       f: work.format || "couplet",
@@ -147,7 +186,7 @@ window.MoYunStore = (() => {
       b: work.banner || "",
       x: Array.isArray(work.lines) ? work.lines.join("\n") : (work.text || ""),
       g: work.signature || "",
-      s: work.selections || {},
+      s: cleanSels,
     };
     const json = JSON.stringify(compact);
     const bytes = new TextEncoder().encode(json);
@@ -155,7 +194,7 @@ window.MoYunStore = (() => {
     for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
     const b64 = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
     const base = window.location.href.split("#")[0];
-    return `${base}#share=${b64}`;
+    return { url: `${base}#share=${b64}`, customCount };
   }
 
   function tryDecodeShareHash() {
@@ -186,13 +225,25 @@ window.MoYunStore = (() => {
     }
   }
 
-  function exportWorksBundle(works) {
+  // ==================== Backup Export/Import (Packages Referenced Custom Glyphs) ====================
+  function exportWorksBundle(works, customMap = null) {
+    const referencedCustom = {};
+    if (customMap) {
+      for (const w of works) {
+        for (const gid of Object.values(w.selections || {})) {
+          if (String(gid).startsWith("custom:") && customMap[gid]) {
+            referencedCustom[gid] = customMap[gid];
+          }
+        }
+      }
+    }
     return JSON.stringify(
       {
-        version: 1,
+        version: 2,
         app: "MoYun Calligraphy",
         exportedAt: new Date().toISOString(),
         works,
+        customGlyphs: referencedCustom,
       },
       null,
       2
@@ -200,22 +251,113 @@ window.MoYunStore = (() => {
   }
 
   function parseImportedBundle(rawText) {
+    if (rawText.length > 8 * 1024 * 1024) {
+      throw new Error("备份文件超过 8MB 上限，无法导入");
+    }
     const data = JSON.parse(rawText);
     const list = Array.isArray(data) ? data : Array.isArray(data.works) ? data.works : null;
     if (!list || !list.length) throw new Error("文件格式不正确，未找到作品列表");
-    return list.map((w, i) => ({
+    const works = list.slice(0, 100).map((w, i) => ({
       id: "imp_" + Date.now().toString(36) + "_" + i,
-      title: w.title || `导入作品 ${i + 1}`,
+      title: String(w.title || `导入作品 ${i + 1}`).slice(0, 40),
       format: w.format || (w.upper || w.lower ? "couplet" : "poem"),
       masterId: w.masterId || "ds:0",
-      upper: w.upper || "",
-      lower: w.lower || "",
-      banner: w.banner || "",
-      lines: Array.isArray(w.lines) ? w.lines : w.text ? String(w.text).split(/\r?\n/).filter(Boolean) : undefined,
-      text: w.text || (Array.isArray(w.lines) ? w.lines.join("\n") : ""),
-      signature: w.signature || "",
-      selections: w.selections || {},
+      upper: String(w.upper || "").slice(0, 40),
+      lower: String(w.lower || "").slice(0, 40),
+      banner: String(w.banner || "").slice(0, 20),
+      lines: Array.isArray(w.lines)
+        ? w.lines.slice(0, 80).map((l) => String(l).slice(0, 80))
+        : w.text
+        ? String(w.text).split(/\r?\n/).filter(Boolean).slice(0, 80)
+        : undefined,
+      text: w.text ? String(w.text).slice(0, 3000) : (Array.isArray(w.lines) ? w.lines.join("\n").slice(0, 3000) : ""),
+      signature: String(w.signature || "").slice(0, 40),
+      selections: w.selections && typeof w.selections === "object" ? w.selections : {},
     }));
+    const customGlyphs = data.customGlyphs && typeof data.customGlyphs === "object" ? data.customGlyphs : {};
+    return { works, customGlyphs };
+  }
+
+  // ==================== Smart Batch Multi-Couplet Text Parser ====================
+  function parseBatchCouplets(rawText, masterId = "ds:0", masterName = "集字") {
+    const blocks = String(rawText || "")
+      .trim()
+      .split(/\n\s*\n+/)
+      .map((b) =>
+        b
+          .split(/\r?\n/)
+          .map((l) => l.trim().replace(/^[•·\-*\d]+[.、\s)]*/, ""))
+          .filter(Boolean)
+      )
+      .filter((b) => b.length > 0);
+
+    const parsed = [];
+    const pushCouplet = (u, l, b, idx) => {
+      const upper = (u || "").replace(/^上联[:：\s]*/, "").trim();
+      const lower = (l || "").replace(/^下联[:：\s]*/, "").trim();
+      const banner = (b || "").replace(/^横批[:：\s]*/, "").trim();
+      if (!upper && !lower) return;
+      parsed.push({
+        id: "batch_" + Date.now().toString(36) + "_" + idx,
+        title: `第${idx + 1}副 · ${(upper || lower).slice(0, 4)}`,
+        format: "couplet",
+        masterId,
+        upper,
+        lower,
+        banner,
+        signature: "",
+        selections: {},
+      });
+    };
+
+    if (blocks.length === 1 && blocks[0].length > 3) {
+      // Single contiguous paste without blank lines: group by 上联/下联/横批 or pairs
+      const lines = blocks[0];
+      let cur = { u: "", l: "", b: "" };
+      const flush = () => {
+        if (cur.u || cur.l) {
+          pushCouplet(cur.u, cur.l, cur.b, parsed.length);
+          cur = { u: "", l: "", b: "" };
+        }
+      };
+      for (const line of lines) {
+        if (/^上联[:：]/.test(line)) {
+          flush();
+          cur.u = line;
+        } else if (/^下联[:：]/.test(line)) {
+          cur.l = line;
+        } else if (/^横批[:：]/.test(line)) {
+          cur.b = line;
+          flush();
+        } else if (!cur.u) {
+          cur.u = line;
+        } else if (!cur.l) {
+          cur.l = line;
+        } else if (!cur.b && line.length <= 6) {
+          cur.b = line;
+          flush();
+        } else {
+          flush();
+          cur.u = line;
+        }
+      }
+      flush();
+    } else {
+      blocks.forEach((lines) => {
+        let u = "", l = "", b = "";
+        for (const line of lines) {
+          if (/^上联[:：]/.test(line)) u = line;
+          else if (/^下联[:：]/.test(line)) l = line;
+          else if (/^横批[:：]/.test(line)) b = line;
+          else if (!u) u = line;
+          else if (!l) l = line;
+          else if (!b) b = line;
+        }
+        pushCouplet(u, l, b, parsed.length);
+      });
+    }
+
+    return parsed;
   }
 
   return {
@@ -227,13 +369,17 @@ window.MoYunStore = (() => {
     savePrintSettings,
     loadCustomGlyphs,
     saveCustomGlyph,
+    mergeCustomGlyphs,
     loadLocalWishes,
     saveLocalWishes,
     loadVotedIds,
     toggleVote,
+    loadCachedLiveIssues,
+    saveCachedLiveIssues,
     encodeShareWork,
     tryDecodeShareHash,
     exportWorksBundle,
     parseImportedBundle,
+    parseBatchCouplets,
   };
 })();
