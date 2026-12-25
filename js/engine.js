@@ -11,13 +11,17 @@ window.MoYunEngine = (() => {
   const CDN_MIRRORS = [
     "https://cdn.jsdelivr.net/gh/neil-zt/calligraphy-community@master/",
     "https://fastly.jsdelivr.net/gh/neil-zt/calligraphy-community@master/",
+    "https://gcore.jsdelivr.net/gh/neil-zt/calligraphy-community@master/",
     "https://raw.githubusercontent.com/neil-zt/calligraphy-community/master/",
   ];
 
+  // Prioritize China-friendly mirror first so WebFonts load rapidly without VPN
   const GOOGLE_FONT_MIRRORS = [
-    "https://fonts.googleapis.com/css2?family=",
     "https://fonts.loli.net/css2?family=",
+    "https://fonts.googleapis.com/css2?family=",
   ];
+
+  let preferredMirrorIdx = 0;
 
   const state = {
     ready: false,
@@ -285,11 +289,11 @@ window.MoYunEngine = (() => {
   }
 
   // ==================== Multi-Mirror Image Loader ====================
-  function loadImageUrl(url) {
+  function loadImageUrl(url, timeoutMs = 6500) {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.crossOrigin = "anonymous";
-      const timer = setTimeout(() => reject(new Error("timeout")), 12000);
+      const timer = setTimeout(() => reject(new Error("timeout")), timeoutMs);
       img.onload = () => {
         clearTimeout(timer);
         resolve(img);
@@ -310,9 +314,13 @@ window.MoYunEngine = (() => {
 
     const p = (async () => {
       let lastErr;
-      for (const mirror of CDN_MIRRORS) {
+      // Try preferred fastest mirror first, then cycle through remaining mirrors
+      for (let step = 0; step < CDN_MIRRORS.length; step++) {
+        const idx = (preferredMirrorIdx + step) % CDN_MIRRORS.length;
         try {
-          return await loadImageUrl(mirror + relPath);
+          const img = await loadImageUrl(CDN_MIRRORS[idx] + relPath, 6000);
+          preferredMirrorIdx = idx;
+          return img;
         } catch (e) {
           lastErr = e;
         }
@@ -989,7 +997,12 @@ window.MoYunEngine = (() => {
     for (let i = 0; i < n; i++) {
       if (onProgress) onProgress(i + 1, n);
       const canvas = await renderA4PageCanvas(plan, i, 300, customStoreMap);
+      const cw = canvas.width;
+      const ch = canvas.height;
       const jpgBlob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
+      // Immediately release mobile Safari / iPad GPU canvas memory!
+      canvas.width = 0;
+      canvas.height = 0;
       const jpgU8 = new Uint8Array(await jpgBlob.arrayBuffer());
 
       const pageObjId = 3 + 3 * i;
@@ -1004,7 +1017,7 @@ window.MoYunEngine = (() => {
       addObj(contentObjId, `<< /Length ${contentStr.length} >>\nstream\n${contentStr}endstream`);
       addObj(
         imgObjId,
-        `<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpgU8.length} >>`,
+        `<< /Type /XObject /Subtype /Image /Width ${cw} /Height ${ch} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpgU8.length} >>`,
         jpgU8
       );
     }

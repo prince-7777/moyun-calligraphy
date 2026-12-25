@@ -13,7 +13,7 @@
 <body>
   <header class="topbar">
     <div class="brand" id="brandHome" title="墨韵集字 · 开源书法社团工坊">
-      <div class="seal">墨韵</div>
+      <div class="seal">墨</div>
       <div class="brand-text">
         <h1>墨韵集字</h1>
         <p class="subtitle">五体 27 种开源名家字库 · 集字 · 临摹 · 叠字 · A4 实寸打印</p>
@@ -21,12 +21,12 @@
     </div>
 
     <nav class="mode-tabs" role="tablist">
-      <button class="tab-btn active" data-tab="editor">创作集字</button>
-      <button class="tab-btn" data-tab="gallery">碑帖名作</button>
-      <button class="tab-btn" data-tab="search">搜字字典</button>
-      <button class="tab-btn" data-tab="practice">专注临摹</button>
-      <button class="tab-btn" data-tab="print">A4 打印</button>
-      <button class="tab-btn" data-tab="wishlist">心愿单</button>
+      <button class="tab-btn active" data-tab="editor"><span class="t-full">创作集字</span><span class="t-mini">集字</span></button>
+      <button class="tab-btn" data-tab="gallery"><span class="t-full">碑帖名作</span><span class="t-mini">名作</span></button>
+      <button class="tab-btn" data-tab="search"><span class="t-full">搜字字典</span><span class="t-mini">搜字</span></button>
+      <button class="tab-btn" data-tab="practice"><span class="t-full">专注临摹</span><span class="t-mini">临摹</span></button>
+      <button class="tab-btn" data-tab="print"><span class="t-full">A4 打印</span><span class="t-mini">打印</span></button>
+      <button class="tab-btn" data-tab="wishlist"><span class="t-full">心愿单</span><span class="t-mini">心愿</span></button>
     </nav>
 
     <div class="topbar-right">
@@ -48,17 +48,17 @@
     <aside class="sidebar">
       <div class="sidebar-header">
         <h2>我的作品 <span id="workCount" class="count-pill">0</span></h2>
-        <button class="btn btn-primary btn-sm" id="btnNewWork">+ 新建作品</button>
+        <div class="sidebar-head-actions">
+          <button class="btn btn-ghost btn-sm" id="btnImportJsonTop" title="导入JSON配置">导入</button>
+          <button class="btn btn-ghost btn-sm" id="btnExportJsonTop" title="导出JSON备份">导出</button>
+          <button class="btn btn-primary btn-sm" id="btnNewWork">+ 新建</button>
+        </div>
       </div>
       <div class="work-list" id="workList"></div>
       <div class="sidebar-footer">
-        <div class="sidebar-io-row">
-          <button class="btn btn-secondary btn-sm" id="btnImportJson">导入配置</button>
-          <button class="btn btn-secondary btn-sm" id="btnExportJson">导出备份</button>
-          <input type="file" id="importJsonInput" accept=".json" hidden />
-        </div>
+        <input type="file" id="importJsonInput" accept=".json" hidden />
         <div class="tip-box">
-          点击任意单字即可切字形；数据存在本地浏览器，点「分享链接」可一键同步给平板或社友。
+          点击任意单字即可切字形；数据存在本地浏览器，点「分享/同步」可一键传给平板或社友。
         </div>
       </div>
     </aside>
@@ -235,8 +235,8 @@
           <option value="normal" selected>标准</option>
           <option value="bold">墨浓</option>
         </select>
-        <button class="btn btn-secondary btn-sm" id="btnOverlayPhoto" title="拍一张自己写的字叠在原帖上对比结构">📷 叠字对临</button>
-        <input type="file" id="overlayPhotoInput" accept="image/*" capture="environment" hidden />
+        <button class="btn btn-secondary btn-sm" id="btnOverlayPhoto" title="拍一张或从相册选自己写的字叠在原帖上对比结构">📷 叠字对临</button>
+        <input type="file" id="overlayPhotoInput" accept="image/*" hidden />
         <button class="btn btn-secondary btn-sm" id="btnWakeLock" title="练字期间防止平板自动息屏">☀ 防息屏</button>
         <button class="btn btn-secondary btn-sm" id="btnFullscreen" title="切换全屏">⛶ 全屏</button>
       </div>
@@ -666,6 +666,25 @@
       <div class="modal-footer">
         <button class="btn btn-secondary btn-sm" id="btnZoomDownload">保存单字高清图</button>
         <button class="btn btn-ghost" data-close="zoomGlyphModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: 图片长按保存（兼容微信/iPad） ==================== -->
+  <div id="saveImageModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="saveImageModal"></div>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <h3 id="saveImageTitle">高清图片预览</h3>
+        <button class="icon-close" data-close="saveImageModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body-scroll" style="align-items:center; text-align:center;">
+        <p class="muted-text" style="margin:0;">手机 / 微信 / iPad 可直接<strong>长按下方图片</strong>保存到相册，电脑可点下方按钮直接下载。</p>
+        <img id="saveImagePreview" alt="高清导出图" style="max-width:100%; max-height:60dvh; border-radius:6px; box-shadow:var(--shadow-sm);" />
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary btn-sm" id="btnSaveImageDirect">直接下载 PNG</button>
+        <button class="btn btn-ghost" data-close="saveImageModal">关闭</button>
       </div>
     </div>
   </div>

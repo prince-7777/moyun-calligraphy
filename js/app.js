@@ -427,25 +427,32 @@
         }
       }
     } else {
-      // Traditional Vertical Scroll (中堂 / 竖幅)
-      const groups = [];
+      // Traditional Vertical Scroll (中堂 / 竖幅) with auto column-wrap for long texts
+      const rawGroups = [];
       let curPart = null;
       slots.forEach((s, i) => {
         if (s.part !== curPart) {
           curPart = s.part;
-          groups.push([]);
+          rawGroups.push([]);
         }
-        groups[groups.length - 1].push(i);
+        rawGroups[rawGroups.length - 1].push(i);
       });
-      const chSize = 86;
-      const colGap = 20;
+      const MAX_PER_COL = 16;
+      const groups = [];
+      rawGroups.forEach((g) => {
+        for (let k = 0; k < g.length; k += MAX_PER_COL) {
+          groups.push(g.slice(k, k + MAX_PER_COL));
+        }
+      });
+      const chSize = groups.length > 14 ? 64 : 86;
+      const colGap = groups.length > 14 ? 14 : 20;
       const maxRows = Math.max(...groups.map((g) => g.length), 6);
       const colCount = groups.length + (signText || sealText ? 1 : 0);
       const innerW = colCount * (chSize + colGap) + 90;
       const innerH = maxRows * (chSize + 8) + 120;
 
-      canvas.width = Math.max(520, innerW + 80);
-      canvas.height = Math.max(640, innerH + 80);
+      canvas.width = Math.min(3200, Math.max(520, innerW + 80));
+      canvas.height = Math.min(3200, Math.max(640, innerH + 80));
       ctx.fillStyle = pal.outer;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -1041,11 +1048,26 @@
     }
   }
 
+  function openSaveImageModal(dataUrl, filename, title = "高清图片预览") {
+    app._saveImgUrl = dataUrl;
+    app._saveImgName = filename;
+    $("saveImageTitle").textContent = title;
+    $("saveImagePreview").src = dataUrl;
+    $("saveImageModal").classList.remove("hidden");
+  }
+
+  function isWeChatOrMobile() {
+    return /MicroMessenger|iPhone|iPad|iPod|Android/i.test(navigator.userAgent || "");
+  }
+
   async function handleExportPdf() {
     const plan = app.printPlan;
     if (!plan || plan.total_pages === 0) {
       showToast("请先勾选要打印的作品");
       return;
+    }
+    if (/MicroMessenger/i.test(navigator.userAgent || "")) {
+      showToast("微信内置浏览器可能限制直接下 PDF，建议点右上角 ··· 选择「在浏览器打开」");
     }
     const btn = $("btnExportPdf");
     const orig = btn.textContent;
@@ -1074,9 +1096,15 @@
     btn.textContent = "正在渲染 300 DPI 高清图…";
     try {
       const c = await E.renderA4PageCanvas(plan, app.currentPage, 300, app.customMap);
-      const blob = await new Promise((res) => c.toBlob(res, "image/png"));
-      triggerDownload(blob, `墨韵集字_A4_第${app.currentPage + 1}页.png`);
-      showToast("已下载当前页 300 DPI 高清 PNG");
+      const fname = `墨韵集字_A4_第${app.currentPage + 1}页.png`;
+      if (isWeChatOrMobile()) {
+        openSaveImageModal(c.toDataURL("image/png"), fname, `A4 第 ${app.currentPage + 1} 页高清图`);
+      } else {
+        const blob = await new Promise((res) => c.toBlob(res, "image/png"));
+        triggerDownload(blob, fname);
+        showToast("已下载当前页 300 DPI 高清 PNG");
+      }
+      c.width = 0; c.height = 0;
     } finally {
       btn.disabled = false;
       btn.textContent = orig;
@@ -1420,9 +1448,25 @@
     if (!file || !app.pickerChar) return;
     const reader = new FileReader();
     reader.onload = () => {
-      const saved = S.saveCustomGlyph(app.pickerChar, reader.result);
-      app.customMap = S.loadCustomGlyphs();
-      applyGlyphSelection(saved.id);
+      // Compress uploaded image down to 360x360 so localStorage 5MB quota is never exceeded
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 360;
+        const scale = Math.min(1, maxSide / Math.max(img.width || 1, img.height || 1));
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round(img.width * scale));
+        c.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = c.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.drawImage(img, 0, 0, c.width, c.height);
+        const compactUrl = c.toDataURL("image/jpeg", 0.88);
+        const saved = S.saveCustomGlyph(app.pickerChar, compactUrl);
+        app.customMap = S.loadCustomGlyphs();
+        applyGlyphSelection(saved.id);
+      };
+      img.onerror = () => showToast("图片读取失败，请换一张图片重试");
+      img.src = reader.result;
     };
     reader.readAsDataURL(file);
   }
@@ -1442,10 +1486,10 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        ["workModal", "pickerModal", "switchMasterModal", "shareModal", "zoomGlyphModal"].forEach(closeModal);
+        ["workModal", "pickerModal", "switchMasterModal", "shareModal", "zoomGlyphModal", "saveImageModal"].forEach(closeModal);
         return;
       }
-      const anyModal = ["workModal", "pickerModal", "switchMasterModal", "shareModal", "zoomGlyphModal"].some(
+      const anyModal = ["workModal", "pickerModal", "switchMasterModal", "shareModal", "zoomGlyphModal", "saveImageModal"].some(
         (id) => !$(id).classList.contains("hidden")
       );
       if (!anyModal && app.activeTab === "practice" && app.practiceMode !== "strip") {
@@ -1544,11 +1588,23 @@
     });
     $("btnDownloadMount").addEventListener("click", () => {
       if (!app.lastMountCanvas) return;
-      app.lastMountCanvas.toBlob((blob) => {
-        const w = getActiveWork();
-        triggerDownload(blob, `${w?.title || "墨韵装裱"}_效果图.png`);
-        showToast("已保存高清装裱效果图 PNG");
-      }, "image/png");
+      const w = getActiveWork();
+      const fname = `${w?.title || "墨韵装裱"}_效果图.png`;
+      if (isWeChatOrMobile()) {
+        openSaveImageModal(app.lastMountCanvas.toDataURL("image/png"), fname, "装裱效果图（长按保存）");
+      } else {
+        app.lastMountCanvas.toBlob((blob) => {
+          triggerDownload(blob, fname);
+          showToast("已保存高清装裱效果图 PNG");
+        }, "image/png");
+      }
+    });
+    $("btnSaveImageDirect").addEventListener("click", () => {
+      if (!app._saveImgUrl) return;
+      const a = document.createElement("a");
+      a.href = app._saveImgUrl;
+      a.download = app._saveImgName || "墨韵集字.png";
+      a.click();
     });
 
     $("btnGoPractice").addEventListener("click", () => {
@@ -1574,12 +1630,12 @@
         showToast("已复制链接");
       }
     });
-    $("btnExportJson").addEventListener("click", () => {
+    $("btnExportJsonTop").addEventListener("click", () => {
       const json = S.exportWorksBundle(app.works);
       triggerDownload(new Blob([json], { type: "application/json" }), `墨韵集字备份_${new Date().toISOString().slice(0, 10)}.json`);
       showToast("已导出作品配置 JSON");
     });
-    $("btnImportJson").addEventListener("click", () => $("importJsonInput").click());
+    $("btnImportJsonTop").addEventListener("click", () => $("importJsonInput").click());
     $("importJsonInput").addEventListener("change", (e) => {
       const f = e.target.files?.[0];
       if (!f) return;
