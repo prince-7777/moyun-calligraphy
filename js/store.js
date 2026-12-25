@@ -95,17 +95,20 @@ window.MoYunStore = (() => {
     },
   ];
 
-  // Legacy unmodified demo fingerprints (v1 devices with old 3 demos) so normal refresh seamlessly upgrades them
-  const LEGACY_UNMODIFIED_DEMO_TEXTS = new Set([
-    "天增岁月人增寿|春满乾坤福满门|万象更新",
-    "非淡泊无以明志|非宁静无以致远|宁静致远",
-    "爆竹声中辞旧岁|梅花香里报新春|辞旧迎新",
-    "一帆风顺年年好|万事如意步步高|吉星高照",
-    "五湖四海皆春色|万水千山尽得辉|万象更新",
-    "龙腾虎跃人间景|鸟语花香天地春|春意盎然",
-    "天泰地泰三阳泰|人和家和万事和|吉庆平安",
-    "天泰地泰三阳泰|人和家和万事和|吉祥如意",
-  ]);
+  // Exact legacy demo records so migration ONLY replaces truly untouched demos
+  // (Codex #1 fix: checks title, masterId, signature, text, and selections!)
+  const LEGACY_EXACT_DEMOS = [
+    { id: "demo_c1", title: "经典春联 · 天增岁月", masterId: "ds:0", upper: "天增岁月人增寿", lower: "春满乾坤福满门", banner: "万象更新", signature: "丙午新春 · 墨韵社集字" },
+    { id: "demo_c2", title: "书房雅联 · 淡泊明志", masterId: "ds:0", upper: "非淡泊无以明志", lower: "非宁静无以致远", banner: "宁静致远", signature: "书房自勉" },
+    { id: "demo_c3", title: "行书春联 · 爆竹迎春", masterId: "ds:9", upper: "爆竹声中辞旧岁", lower: "梅花香里报新春", banner: "辞旧迎新", signature: "集王羲之圣教序" },
+    { id: "demo_c1", title: "赵孟頫行楷 · 天增岁月", masterId: "ds:0", upper: "天增岁月人增寿", lower: "春满乾坤福满门", banner: "万象更新", signature: "元·赵孟頫三门记" },
+    { id: "demo_c2", title: "王羲之行书 · 爆竹迎春", masterId: "ds:9", upper: "爆竹声中辞旧岁", lower: "梅花香里报新春", banner: "辞旧迎新", signature: "晋·王羲之圣教序" },
+    { id: "demo_c3", title: "颜真卿唐楷 · 一帆风顺", masterId: "ds:1", upper: "一帆风顺年年好", lower: "万事如意步步高", banner: "吉星高照", signature: "唐·颜真卿多宝塔" },
+    { id: "demo_c4", title: "邓石如隶书 · 五湖四海", masterId: "ds:16", upper: "五湖四海皆春色", lower: "万水千山尽得辉", banner: "万象更新", signature: "清·邓石如隶书" },
+    { id: "demo_c5", title: "草书体验 · 龙腾虎跃", masterId: "wf:liujian_cao", upper: "龙腾虎跃人间景", lower: "鸟语花香天地春", banner: "春意盎然", signature: "开源草书体验" },
+    { id: "demo_c6", title: "中山王篆 · 三阳开泰", masterId: "wf:jfzsk_seal", upper: "天泰地泰三阳泰", lower: "人和家和万事和", banner: "吉庆平安", signature: "战国中山王篆" },
+    { id: "demo_c6", title: "中山王篆 · 三阳开泰", masterId: "wf:jfzsk_seal", upper: "天泰地泰三阳泰", lower: "人和家和万事和", banner: "吉祥如意", signature: "战国中山王篆" },
+  ];
 
   const DEFAULT_PRINT = {
     cell_mm: 92,
@@ -142,10 +145,20 @@ window.MoYunStore = (() => {
   function isUnmodifiedBuiltinWork(w) {
     if (!w || !String(w.id || "").startsWith("demo_")) return false;
     if (w.isBuiltin === false) return false;
-    const selCount = Object.keys(w.selections || {}).length;
-    if (selCount > 0) return false;
-    const key = `${w.upper || ""}|${w.lower || ""}|${w.banner || ""}`;
-    return Boolean(w.isBuiltin) || LEGACY_UNMODIFIED_DEMO_TEXTS.has(key);
+    if (Object.keys(w.selections || {}).length > 0) return false;
+    if (w.isBuiltin === true) return true;
+    // Legacy works without isBuiltin flag: verify EVERY editable field matches an exact legacy default!
+    return LEGACY_EXACT_DEMOS.some(
+      (d) =>
+        d.id === w.id &&
+        d.title === (w.title || "") &&
+        d.masterId === (w.masterId || "ds:0") &&
+        (w.format || "couplet") === "couplet" &&
+        d.upper === (w.upper || "") &&
+        d.lower === (w.lower || "") &&
+        d.banner === (w.banner || "") &&
+        d.signature === (w.signature || "")
+    );
   }
 
   function loadWorks() {
@@ -154,19 +167,23 @@ window.MoYunStore = (() => {
 
     if (!Array.isArray(arr) || arr.length === 0) {
       const init = JSON.parse(JSON.stringify(DEFAULT_WORKS));
-      safeWrite(KEY_WORKS, init);
-      safeWrite(KEY_BUILTIN_VER, BUILTIN_VERSION);
+      if (safeWrite(KEY_WORKS, init)) {
+        safeWrite(KEY_BUILTIN_VER, BUILTIN_VERSION);
+      }
       return init;
     }
 
     // Auto-refresh unmodified built-in showcase on normal refresh so PC / iPad / Phone stay aligned,
     // while strictly preserving 100% of user-created or user-edited works!
+    // (Codex #5 fix: only advance KEY_BUILTIN_VER when KEY_WORKS write succeeds!)
     if (savedVer < BUILTIN_VERSION) {
       const userWorks = arr.filter((w) => !isUnmodifiedBuiltinWork(w));
-      const freshBuiltins = JSON.parse(JSON.stringify(DEFAULT_WORKS));
+      const userIds = new Set(userWorks.map((w) => w.id));
+      const freshBuiltins = JSON.parse(JSON.stringify(DEFAULT_WORKS)).filter((b) => !userIds.has(b.id));
       const merged = [...userWorks, ...freshBuiltins];
-      safeWrite(KEY_WORKS, merged);
-      safeWrite(KEY_BUILTIN_VER, BUILTIN_VERSION);
+      if (safeWrite(KEY_WORKS, merged)) {
+        safeWrite(KEY_BUILTIN_VER, BUILTIN_VERSION);
+      }
       return merged;
     }
 
@@ -185,8 +202,11 @@ window.MoYunStore = (() => {
 
   function loadPrintSettings(works) {
     const ps = { ...DEFAULT_PRINT, ...(safeParse(KEY_PRINT, {}) || {}) };
+    const validIds = new Set(works.map((w) => w.id));
     if (!Array.isArray(ps.selected_work_ids)) {
       ps.selected_work_ids = works.map((w) => w.id);
+    } else {
+      ps.selected_work_ids = ps.selected_work_ids.filter((id) => validIds.has(id));
     }
     return ps;
   }
@@ -257,16 +277,22 @@ window.MoYunStore = (() => {
     return safeWrite(KEY_ISSUES_CACHE, { ts: Date.now(), issues });
   }
 
-  // ==================== Content Fingerprint & Smart Merge Dedup ====================
-  function workContentKey(w) {
+  // ==================== Content Fingerprint & Safe Merge Dedup ====================
+  // Codex #2 & #6 fixes:
+  // - Match by exact ID first; ONLY deduplicate by full exact snapshot (title + signature + text + master + selections)
+  //   so two distinct user variants of the same couplet with different titles/glyphs NEVER overwrite each other!
+  // - Preserve original order [A, B, C] when importing multiple new works instead of reversing to [C, B, A].
+  function exactWorkSignature(w) {
     const body = w.format === "couplet"
       ? `${w.upper || ""}|${w.lower || ""}|${w.banner || ""}`
       : (Array.isArray(w.lines) ? w.lines.join("\n") : (w.text || ""));
-    return `${w.format || "couplet"}::${w.masterId || "ds:0"}::${body}`;
+    const sels = Object.entries(w.selections || {}).sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify([w.title || "", w.format || "couplet", w.masterId || "ds:0", body, w.signature || "", sels]);
   }
 
   function mergeImportedWorks(existingWorks, incomingWorks) {
     const result = [...existingWorks];
+    const newlyAdded = [];
     let added = 0;
     let updated = 0;
     let firstId = null;
@@ -274,8 +300,8 @@ window.MoYunStore = (() => {
     for (const inc of incomingWorks) {
       const clean = { ...inc, isBuiltin: false };
       const idxById = clean.id ? result.findIndex((w) => w.id === clean.id) : -1;
-      const idxByContent = idxById < 0 ? result.findIndex((w) => workContentKey(w) === workContentKey(clean)) : -1;
-      const matchIdx = idxById >= 0 ? idxById : idxByContent;
+      const idxExact = idxById < 0 ? result.findIndex((w) => exactWorkSignature(w) === exactWorkSignature(clean)) : -1;
+      const matchIdx = idxById >= 0 ? idxById : idxExact;
 
       if (matchIdx >= 0) {
         const keepId = result[matchIdx].id;
@@ -284,12 +310,19 @@ window.MoYunStore = (() => {
         if (!firstId) firstId = keepId;
       } else {
         const newId = clean.id || ("imp_" + Date.now().toString(36) + "_" + added);
-        result.unshift({ ...clean, id: newId });
-        added++;
+        // Also avoid duplicate IDs inside the same incoming bundle
+        const dupInNew = newlyAdded.findIndex((w) => w.id === newId);
+        if (dupInNew >= 0) {
+          newlyAdded[dupInNew] = { ...clean, id: newId };
+          updated++;
+        } else {
+          newlyAdded.push({ ...clean, id: newId });
+          added++;
+        }
         if (!firstId) firstId = newId;
       }
     }
-    return { works: result, added, updated, firstId };
+    return { works: [...newlyAdded, ...result], added, updated, firstId };
   }
 
   // ==================== Cross-Device Share URL & Custom Glyph Warning ====================

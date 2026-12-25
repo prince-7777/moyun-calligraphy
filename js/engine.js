@@ -799,33 +799,94 @@ window.MoYunEngine = (() => {
     return outC;
   }
 
-  // Detect whether a loaded WebFont actually contains a glyph for `ch` (prevents silent fallback to YaHei/Arial)
-  function fontHasGlyph(fontFamily, ch) {
-    const s = 48;
-    const renderProbe = (fontCss) => {
-      const c = document.createElement("canvas");
-      c.width = s;
-      c.height = s;
-      const ctx = c.getContext("2d", { willReadFrequently: true });
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, s, s);
-      ctx.font = `36px ${fontCss}`;
-      ctx.fillStyle = "#000000";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(ch, s / 2, s / 2);
-      const d = ctx.getImageData(0, 0, s, s).data;
-      c.width = 0;
-      return d;
-    };
-    const a = renderProbe(`"${fontFamily}", sans-serif`);
-    const b = renderProbe("sans-serif");
-    let diff = 0, inkA = 0;
-    for (let i = 0; i < a.length; i += 4) {
-      if (a[i] < 220) inkA++;
-      if (Math.abs(a[i] - b[i]) > 25) diff++;
+  // Dual-Fallback Tight-Bounding-Box Glyph Detector:
+  // Crops probe renders to their tight ink bounding box BEFORE comparing so font-metrics baseline shifts
+  // (e.g. textBaseline="middle" shifting fallback YaHei up/down) can NEVER cause false positives!
+  const glyphPresenceCache = new Map();
+
+  function cropProbeMask(fontCss, ch) {
+    const s = 56;
+    const c = document.createElement("canvas");
+    c.width = s;
+    c.height = s;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, s, s);
+    ctx.font = `38px ${fontCss}`;
+    ctx.fillStyle = "#000000";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(ch, s / 2, s / 2);
+    const d = ctx.getImageData(0, 0, s, s).data;
+    let x1 = s, y1 = s, x2 = -1, y2 = -1, ink = 0;
+    for (let y = 0; y < s; y++) {
+      for (let x = 0; x < s; x++) {
+        if (d[(y * s + x) * 4] < 210) {
+          ink++;
+          if (x < x1) x1 = x;
+          if (x > x2) x2 = x;
+          if (y < y1) y1 = y;
+          if (y > y2) y2 = y;
+        }
+      }
     }
-    return inkA >= 8 && diff >= 12;
+    if (ink < 6 || x2 < x1 || y2 < y1) {
+      c.width = 0;
+      return null;
+    }
+    const cw = x2 - x1 + 1;
+    const chH = y2 - y1 + 1;
+    const norm = 24;
+    const nc = document.createElement("canvas");
+    nc.width = norm;
+    nc.height = norm;
+    const nctx = nc.getContext("2d", { willReadFrequently: true });
+    nctx.fillStyle = "#ffffff";
+    nctx.fillRect(0, 0, norm, norm);
+    nctx.drawImage(c, x1, y1, cw, chH, 0, 0, norm, norm);
+    const nd = nctx.getImageData(0, 0, norm, norm).data;
+    const mask = new Uint8Array(norm * norm);
+    for (let i = 0, j = 0; i < nd.length; i += 4, j++) {
+      mask[j] = nd[i] < 190 ? 1 : 0;
+    }
+    c.width = 0;
+    nc.width = 0;
+    return { cw, chH, mask };
+  }
+
+  function maskDiffRatio(a, b) {
+    if (!a || !b) return 1;
+    let diff = 0;
+    for (let i = 0; i < a.mask.length; i++) {
+      if (a.mask[i] !== b.mask[i]) diff++;
+    }
+    const ratioDiff = Math.abs(a.cw / Math.max(1, a.chH) - b.cw / Math.max(1, b.chH));
+    return diff / a.mask.length + ratioDiff * 0.35;
+  }
+
+  function fontHasGlyph(fontFamily, ch) {
+    const cacheKey = `${fontFamily}|${ch}`;
+    if (glyphPresenceCache.has(cacheKey)) return glyphPresenceCache.get(cacheKey);
+
+    const pSans = cropProbeMask(`"${fontFamily}", sans-serif`, ch);
+    const pSerif = cropProbeMask(`"${fontFamily}", serif`, ch);
+    if (!pSans || !pSerif) {
+      glyphPresenceCache.set(cacheKey, false);
+      return false;
+    }
+    const bSans = cropProbeMask("sans-serif", ch);
+    const bSerif = cropProbeMask("serif", ch);
+
+    // If fontFamily truly provides `ch`, both pSans and pSerif render the SAME glyph from fontFamily
+    // AND it won't match both system fallback baselines simultaneously.
+    const selfDiff = maskDiffRatio(pSans, pSerif);
+    const vsSans = maskDiffRatio(pSans, bSans);
+    const vsSerif = maskDiffRatio(pSerif, bSerif);
+
+    const present = selfDiff < 0.045 && (vsSans > 0.06 || vsSerif > 0.06);
+    if (glyphPresenceCache.size > 4000) glyphPresenceCache.clear();
+    glyphPresenceCache.set(cacheKey, present);
+    return present;
   }
 
   function renderFontToCanvas(fontCss, ch, targetSize, weight = "normal", strokeRatio = 0) {
@@ -919,20 +980,59 @@ window.MoYunEngine = (() => {
       const [mid, ch] = gid.split("|");
       const m = state.masterMap[mid];
       if (m) {
-        const candidates = lookupKeys(ch);
-        const strokeRatio =
-          mid === "wf:jfzsk_seal"
+        const orderedCandidates = () => {
+          const base = lookupKeys(ch);
+          const pref = m.preferTrad ? toTrad(ch) : toSimp(ch);
+          return [pref, ...base.filter((k) => k !== pref)].filter(Boolean);
+        };
+        const getStroke = (id) =>
+          id === "wf:jfzsk_seal"
             ? (weight === "light" ? 0.008 : weight === "bold" ? 0.022 : 0.015)
             : 0;
-        for (const cand of candidates) {
+
+        // 1. Try primary requested WebFont across preferred & variant codepoints
+        for (const cand of orderedCandidates()) {
           const ok = await ensureWebFont(mid, cand, onNotify);
           if (ok && fontHasGlyph(m.fontFamily, cand)) {
-            const c = renderFontToCanvas(`"${m.fontFamily}"`, cand, targetSize, weight, strokeRatio);
+            const c = renderFontToCanvas(`"${m.fontFamily}"`, cand, targetSize, weight, getStroke(mid));
             if (c) return c;
           }
         }
+
+        // 2. Codex #3 fix: Before falling back to system KaiTi, try script-matched sibling calligraphy WebFonts!
+        const siblingMap = {
+          "wf:jfzsk_seal": ["wf:lxgw_seal"],
+          "wf:lxgw_seal": ["wf:jfzsk_seal"],
+          "wf:liujian_cao": ["wf:longcang"],
+          "wf:longcang": ["wf:liujian_cao"],
+          "wf:dongpo_xingkai": ["wf:dongpo_xingshu", "wf:mashanzheng"],
+          "wf:dongpo_xingshu": ["wf:dongpo_xingkai", "wf:zhimang_xing"],
+          "wf:zhimang_xing": ["wf:mashanzheng", "wf:dongpo_xingkai"],
+          "wf:mashanzheng": ["wf:dongpo_xingkai", "wf:zhimang_xing"],
+        };
+        for (const sibId of siblingMap[mid] || []) {
+          const sib = state.masterMap[sibId];
+          if (!sib || sib.sourceType !== "webfont") continue;
+          const sibPref = sib.preferTrad ? toTrad(ch) : toSimp(ch);
+          const sibCands = [sibPref, ...lookupKeys(ch).filter((k) => k !== sibPref)].filter(Boolean);
+          for (const cand of sibCands) {
+            const ok = await ensureWebFont(sibId, cand, null);
+            if (ok && fontHasGlyph(sib.fontFamily, cand)) {
+              const c = renderFontToCanvas(`"${sib.fontFamily}"`, cand, targetSize, weight, getStroke(sibId));
+              if (c) {
+                c._isFallback = true;
+                c._fallbackLabel = sib.name;
+                return c;
+              }
+            }
+          }
+        }
+
         const fb = renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', ch, targetSize, weight);
-        if (fb) fb._isFallback = true;
+        if (fb) {
+          fb._isFallback = true;
+          fb._fallbackLabel = "楷体兜底";
+        }
         return fb;
       }
     }
@@ -959,13 +1059,14 @@ window.MoYunEngine = (() => {
     const p = (async () => {
       const canvas = await renderGlyphToCanvas(gid, size, weight, customStoreMap, onNotify);
       const isFallback = Boolean(canvas?._isFallback);
+      const fallbackLabel = canvas?._fallbackLabel || "";
       const url = canvas.toDataURL("image/png");
       canvas.width = 0;
       canvas.height = 0;
       if (!gid.startsWith("custom:") && !isFallback) {
         lruSet(state.enhancedCache, key, url, MAX_ENHANCED_CACHE);
       }
-      return { url, fallback: isFallback };
+      return { url, fallback: isFallback, fallbackLabel };
     })().finally(() => {
       state.inFlightRenders.delete(key);
     });
@@ -1328,7 +1429,9 @@ window.MoYunEngine = (() => {
       const cw = canvas.width, ch = canvas.height;
       const jpgBlob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
       canvas.width = 0; canvas.height = 0;
+      if (shouldCancel && shouldCancel()) throw new Error("CANCELLED");
       const jpgU8 = new Uint8Array(await jpgBlob.arrayBuffer());
+      if (shouldCancel && shouldCancel()) throw new Error("CANCELLED");
 
       const pageObjId = 3 + 3 * i;
       const contentObjId = 4 + 3 * i;
@@ -1353,6 +1456,7 @@ window.MoYunEngine = (() => {
       pushStr(String(offsets[id]).padStart(10, "0") + " 00000 n \n");
     }
     pushStr(`trailer\n<< /Size ${totalObjs + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`);
+    if (shouldCancel && shouldCancel()) throw new Error("CANCELLED");
     return new Blob(parts, { type: "application/pdf" });
   }
 

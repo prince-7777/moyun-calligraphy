@@ -35,6 +35,9 @@
     mountPaper: "red_gold",
     lastMountCanvas: null,
     mountToken: 0,
+    stageRenderId: 0,
+    stageSlots: [],
+    stageRuntimeFallbacks: new Map(), // slotKey -> fallbackLabel (Codex #4 truthful coverage!)
     // Gallery filters
     masterScriptFilter: "全部",
     mwCatFilter: "全部",
@@ -164,10 +167,10 @@
         )
       : null;
 
-  function loadGlyphIntoImg(imgEl, gid, size, weight, token) {
+  function loadGlyphIntoImg(imgEl, gid, size, weight, token, onResult = null) {
     const box = imgEl.parentElement;
     E.renderGlyphDataUrl(gid, size, weight, app.customMap, showToast)
-      .then(({ url, fallback }) => {
+      .then(({ url, fallback, fallbackLabel }) => {
         if (imgEl.dataset.token !== token) return;
         imgEl.src = url;
         box?.classList.remove("is-loading");
@@ -175,16 +178,22 @@
         if (fallback) {
           imgEl.dataset.fallback = "1";
           tile?.classList.add("is-fallback");
+          const pill = tile?.querySelector(".source-pill");
+          if (pill) {
+            pill.textContent = fallbackLabel || "兜底补齐";
+            pill.className = "source-pill font";
+          }
         } else {
           delete imgEl.dataset.fallback;
         }
+        if (onResult) onResult({ fallback, fallbackLabel });
       })
       .catch(() => {
         if (imgEl.dataset.token === token) box?.classList.remove("is-loading");
       });
   }
 
-  function bindAsyncGlyphImg(imgEl, gid, size = 220, weight = null, eager = false) {
+  function bindAsyncGlyphImg(imgEl, gid, size = 220, weight = null, eager = false, onResult = null) {
     const w = weight || currentInkWeight();
     const token = `${gid}|${size}|${w}|${Math.random()}`;
     imgEl.dataset.token = token;
@@ -192,13 +201,13 @@
     box?.classList.add("is-loading");
 
     if (eager || !lazyObserver) {
-      loadGlyphIntoImg(imgEl, gid, size, w, token);
+      loadGlyphIntoImg(imgEl, gid, size, w, token, onResult);
       return;
     }
 
     lazyTasks.set(imgEl, () => {
       if (imgEl.dataset.token === token) {
-        loadGlyphIntoImg(imgEl, gid, size, w, token);
+        loadGlyphIntoImg(imgEl, gid, size, w, token, onResult);
       }
     });
     lazyObserver.observe(imgEl);
@@ -328,7 +337,47 @@
     syncMobileBarAndSheet();
   }
 
-  function makeEditorTile(slot) {
+  function updateCoverageBar(work, slots) {
+    const covBar = $("coverageBar");
+    if (!work || !slots || !slots.length) {
+      covBar.classList.add("hidden");
+      return;
+    }
+    const cov = E.computeWorkCoverage(work, slots);
+    const primaryId = work.masterId || "ds:0";
+    // Codex #4 fix: subtract slots that fell back at runtime from their exact bucket!
+    let rtPrimaryFail = 0;
+    let rtOtherFail = 0;
+    for (const s of slots) {
+      if (!app.stageRuntimeFallbacks.has(s.slotKey)) continue;
+      const gid = s.gid || "";
+      const isPrimary =
+        (gid.startsWith("wf:") && gid.split("|")[0] === primaryId) ||
+        (gid.startsWith("ds:") && ("ds:" + gid.slice(3).split("|")[0]) === primaryId);
+      if (isPrimary) rtPrimaryFail++;
+      else rtOtherFail++;
+    }
+    const effectivePrimary = Math.max(0, cov.primaryCount - rtPrimaryFail);
+    const totalFallback = cov.fallbackCount + rtPrimaryFail + rtOtherFail;
+    const effectivePct = cov.total ? Number(((effectivePrimary / cov.total) * 100).toFixed(1)) : 100;
+
+    const parts = [`共 ${cov.total} 字`, `${cov.primaryName}原迹/主字库 ${effectivePrimary} 字`];
+    if (cov.lineageCount > 0) parts.push(`同脉补字 ${cov.lineageCount} 字`);
+    if (cov.otherAuthCount > 0) parts.push(`他家真迹 ${cov.otherAuthCount} 字`);
+    if (cov.webfontCount > 0) parts.push(`开源字库补字 ${cov.webfontCount} 字`);
+    if (cov.customCount > 0) parts.push(`自定义图 ${cov.customCount} 字`);
+    if (totalFallback > 0) parts.push(`缺字/网络兜底 ${totalFallback} 字`);
+
+    const hasMixed = effectivePrimary < cov.total;
+    covBar.className = "coverage-bar" + (hasMixed ? " has-fallback" : "");
+    covBar.innerHTML = `
+      <span>${escapeHtml(parts.join(" · "))}</span>
+      <span class="coverage-pct">主书体占比 ${effectivePct}%${hasMixed ? "（点任意单字可自选替换）" : ""}</span>
+    `;
+    covBar.classList.remove("hidden");
+  }
+
+  function makeEditorTile(slot, work, renderId) {
     const desc = E.describeGlyph(slot.gid);
     const tile = document.createElement("div");
     tile.className = "glyph-tile" + (desc.cls === "font" ? " is-fallback" : "");
@@ -343,7 +392,15 @@
         <span class="source-pill ${desc.cls}">${escapeHtml(desc.label)}</span>
       </div>
     `;
-    bindAsyncGlyphImg(tile.querySelector("img"), slot.gid, 220);
+    bindAsyncGlyphImg(tile.querySelector("img"), slot.gid, 220, null, false, ({ fallback, fallbackLabel }) => {
+      if (renderId !== app.stageRenderId) return;
+      if (fallback) {
+        app.stageRuntimeFallbacks.set(slot.slotKey, fallbackLabel || "兜底");
+        updateCoverageBar(work, app.stageSlots);
+      } else if (app.stageRuntimeFallbacks.delete(slot.slotKey)) {
+        updateCoverageBar(work, app.stageSlots);
+      }
+    });
     tile.addEventListener("click", () => {
       openPicker(slot.slotKey, slot.char, `${slot.partName}${slot.partPos}`, getActiveWork());
     });
@@ -379,25 +436,10 @@
     if (getActiveWork()?.id !== w.id) return;
 
     const slots = E.extractWorkSlots(w, getCustomList());
-    const covBar = $("coverageBar");
-    if (slots.length > 0) {
-      const cov = E.computeWorkCoverage(w, slots);
-      const parts = [`共 ${cov.total} 字`, `${cov.primaryName}原迹/主字库 ${cov.primaryCount} 字`];
-      if (cov.lineageCount > 0) parts.push(`同脉补字 ${cov.lineageCount} 字`);
-      if (cov.otherAuthCount > 0) parts.push(`他家真迹 ${cov.otherAuthCount} 字`);
-      if (cov.webfontCount > 0) parts.push(`开源字库补字 ${cov.webfontCount} 字`);
-      if (cov.customCount > 0) parts.push(`自定义图 ${cov.customCount} 字`);
-      if (cov.fallbackCount > 0) parts.push(`系统兜底 ${cov.fallbackCount} 字`);
-      const hasMixed = cov.primaryCount < cov.total;
-      covBar.className = "coverage-bar" + (hasMixed ? " has-fallback" : "");
-      covBar.innerHTML = `
-        <span>${escapeHtml(parts.join(" · "))}</span>
-        <span class="coverage-pct">主书体占比 ${cov.pct}%${hasMixed ? "（点任意单字可自选替换）" : ""}</span>
-      `;
-      covBar.classList.remove("hidden");
-    } else {
-      covBar.classList.add("hidden");
-    }
+    const renderId = ++app.stageRenderId;
+    app.stageSlots = slots;
+    app.stageRuntimeFallbacks = new Map();
+    updateCoverageBar(w, slots);
     stage.innerHTML = "";
 
     if (app.editorLayout === "mount") {
@@ -416,7 +458,7 @@
         wrap.innerHTML = `<div class="part-caption">横批（点击任意单字切换字形）</div>`;
         const row = document.createElement("div");
         row.className = "banner-row";
-        bannerSlots.forEach((s) => row.appendChild(makeEditorTile(s)));
+        bannerSlots.forEach((s) => row.appendChild(makeEditorTile(s, w, renderId)));
         wrap.appendChild(row);
         stage.appendChild(wrap);
       }
@@ -427,12 +469,12 @@
       const colL = document.createElement("div");
       colL.className = "couplet-col";
       colL.innerHTML = `<div class="part-caption">下联（左）</div>`;
-      lowerSlots.forEach((s) => colL.appendChild(makeEditorTile(s)));
+      lowerSlots.forEach((s) => colL.appendChild(makeEditorTile(s, w, renderId)));
 
       const colU = document.createElement("div");
       colU.className = "couplet-col";
       colU.innerHTML = `<div class="part-caption">上联（右）</div>`;
-      upperSlots.forEach((s) => colU.appendChild(makeEditorTile(s)));
+      upperSlots.forEach((s) => colU.appendChild(makeEditorTile(s, w, renderId)));
 
       cols.appendChild(colL);
       cols.appendChild(colU);
@@ -450,7 +492,7 @@
       for (const [, lineSlots] of groups) {
         const col = document.createElement("div");
         col.className = "poem-col";
-        lineSlots.forEach((s) => col.appendChild(makeEditorTile(s)));
+        lineSlots.forEach((s) => col.appendChild(makeEditorTile(s, w, renderId)));
         rtl.appendChild(col);
       }
       wrap.appendChild(rtl);
@@ -470,7 +512,7 @@
         sec.innerHTML = `<div class="part-caption">${escapeHtml(label)}（${gSlots.length}字）</div>`;
         const row = document.createElement("div");
         row.className = "flat-row";
-        gSlots.forEach((s) => row.appendChild(makeEditorTile(s)));
+        gSlots.forEach((s) => row.appendChild(makeEditorTile(s, w, renderId)));
         sec.appendChild(row);
         stage.appendChild(sec);
       }
@@ -629,7 +671,8 @@
         }
         rawGroups[rawGroups.length - 1].push(i);
       });
-      const MAX_PER_COL = 16;
+      // Codex #7 fix: adapt rows-per-column & glyph size so even huge multi-thousand-char poems NEVER clip past 3200px!
+      const MAX_PER_COL = Math.max(16, Math.ceil(Math.sqrt(slots.length * 1.15)));
       const groups = [];
       rawGroups.forEach((g) => {
         for (let k = 0; k < g.length; k += MAX_PER_COL) groups.push(g.slice(k, k + MAX_PER_COL));
@@ -638,23 +681,29 @@
       const colCount = groups.length + (signText || sealText ? 1 : 0);
       let chSize = groups.length > 14 ? 64 : 86;
       let colGap = groups.length > 14 ? 14 : 20;
-      // Dynamically fit ultra-long scrolls (>38 cols) cleanly inside 3200px max width with zero clipping!
       const maxPaperW = 3120;
+      const maxPaperH = 3120;
       if (colCount * (chSize + colGap) + 90 > maxPaperW) {
-        const slotW = Math.max(24, Math.floor((maxPaperW - 90) / Math.max(1, colCount)));
-        colGap = Math.max(4, Math.floor(slotW * 0.16));
-        chSize = Math.max(20, slotW - colGap);
+        const slotW = (maxPaperW - 90) / Math.max(1, colCount);
+        colGap = Math.max(2, Math.floor(slotW * 0.14));
+        chSize = Math.max(10, Math.floor(slotW - colGap));
       }
-      const innerW = colCount * (chSize + colGap) + 90;
-      const innerH = Math.min(3120, maxRows * (chSize + 8) + 120);
+      let rowGap = 8;
+      if (maxRows * (chSize + rowGap) + 120 > maxPaperH) {
+        const slotH = (maxPaperH - 120) / Math.max(1, maxRows);
+        rowGap = Math.max(1, Math.floor(slotH * 0.08));
+        chSize = Math.min(chSize, Math.max(10, Math.floor(slotH - rowGap)));
+      }
+      const innerW = Math.min(maxPaperW, colCount * (chSize + colGap) + 90);
+      const innerH = Math.min(maxPaperH, maxRows * (chSize + rowGap) + 120);
 
       canvas.width = Math.min(3200, Math.max(520, innerW + 80));
       canvas.height = Math.min(3200, Math.max(640, innerH + 80));
       ctx.fillStyle = pal.outer;
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-      const px = (canvas.width - innerW) / 2;
-      const py = (canvas.height - innerH) / 2;
+      const px = Math.max(16, (canvas.width - innerW) / 2);
+      const py = Math.max(16, (canvas.height - innerH) / 2);
       drawPaperRect(px, py, innerW, innerH);
 
       let colX = px + innerW - 55 - chSize;
@@ -662,7 +711,7 @@
         let cy = py + 58;
         indices.forEach((idx) => {
           drawInkGlyph(glyphCanvases[idx], colX, cy, chSize);
-          cy += chSize + 8;
+          cy += chSize + rowGap;
         });
         colX -= chSize + colGap;
       });
