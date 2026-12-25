@@ -1,38 +1,23 @@
 /**
- * MoYun Calligraphy Service Worker (Versioned Offline Shell + Bounded Glyph Cache)
+ * MoYun Calligraphy Service Worker v7
+ * Strategy designed for instant normal-refresh freshness + fast glyph caching:
+ * - HTML / JS / CSS / mutable JSON -> Network-First (cache: 'no-cache'), offline fallback to cache
+ *   => ONE single normal F5 / pull-to-refresh ALWAYS loads the latest deployed version!
+ * - Immutable index shards (/data/idx/*) & CDN glyph GIFs / WOFF2 fonts -> Cache-First (bounded)
+ *   => Instant repeat rendering & zero wasted bandwidth.
  */
 
-const SHELL_CACHE = "moyun-shell-v6";
-const DATA_CACHE = "moyun-data-v6";
+const SHELL_CACHE = "moyun-shell-v7";
+const SHARD_CACHE = "moyun-shards-v1";
 const GLYPH_CACHE = "moyun-glyphs-v2";
 const MAX_GLYPH_ENTRIES = 600;
 
-const SHELL_ASSETS = [
-  "./",
-  "./index.html",
-  "./css/app.css",
-  "./js/engine.js",
-  "./js/store.js",
-  "./js/app.js",
-  "./manifest.json",
-  "./data/idx/meta.json",
-  "./data/masters.json",
-  "./data/s2t.json",
-  "./data/homographs.json",
-];
-
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches
-      .open(SHELL_CACHE)
-      .then((cache) => cache.addAll(SHELL_ASSETS))
-      .catch(() => {})
-      .then(() => self.skipWaiting())
-  );
+self.addEventListener("install", () => {
+  self.skipWaiting();
 });
 
 self.addEventListener("activate", (event) => {
-  const valid = new Set([SHELL_CACHE, DATA_CACHE, GLYPH_CACHE]);
+  const valid = new Set([SHELL_CACHE, SHARD_CACHE, GLYPH_CACHE]);
   event.waitUntil(
     caches
       .keys()
@@ -62,7 +47,7 @@ self.addEventListener("fetch", (event) => {
   // Never intercept live GitHub API requests
   if (url.hostname === "api.github.com") return;
 
-  // 1. Third-party calligraphy glyph GIFs & open-source WOFF2 fonts: Cache-First (bounded)
+  // 1. Third-party calligraphy glyph GIFs & open-source WOFF2/TTF fonts: Cache-First (bounded)
   const isGlyphOrFont =
     (url.hostname.includes("jsdelivr.net") || url.hostname === "raw.githubusercontent.com") &&
     /\.(gif|png|woff2|ttf|otf)$/i.test(url.pathname);
@@ -81,20 +66,38 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // 2. Same-origin static assets & data shards: Stale-While-Revalidate (instant repeat load + fresh updates)
-  if (url.origin === self.location.origin) {
-    const targetCache = url.pathname.includes("/data/") ? DATA_CACHE : SHELL_CACHE;
+  if (url.origin !== self.location.origin) return;
+
+  // 2. Heavy immutable glyph index shards (/data/idx/*.json): Cache-First for instant load
+  if (url.pathname.includes("/data/idx/")) {
     event.respondWith(
-      caches.open(targetCache).then(async (cache) => {
+      caches.open(SHARD_CACHE).then(async (cache) => {
         const hit = await cache.match(req);
-        const netPromise = fetch(req)
-          .then((resp) => {
-            if (resp && resp.ok) cache.put(req, resp.clone());
-            return resp;
-          })
-          .catch(() => null);
-        return hit || (await netPromise) || new Response("Offline", { status: 503 });
+        if (hit) return hit;
+        const resp = await fetch(req);
+        if (resp && resp.ok) cache.put(req, resp.clone());
+        return resp;
       })
     );
+    return;
   }
+
+  // 3. App code & mutable data (HTML / CSS / JS / masters / masterworks / roadmap / s2t / issues):
+  //    Network-First with no-cache revalidation so ONE normal refresh ALWAYS gets the latest version!
+  event.respondWith(
+    caches.open(SHELL_CACHE).then(async (cache) => {
+      try {
+        const fresh = await fetch(req.url, { cache: "no-cache" });
+        if (fresh && fresh.ok) {
+          cache.put(req, fresh.clone());
+          return fresh;
+        }
+        const hit = await cache.match(req);
+        return hit || fresh;
+      } catch (_) {
+        const hit = await cache.match(req);
+        return hit || new Response("Offline", { status: 503 });
+      }
+    })
+  );
 });
