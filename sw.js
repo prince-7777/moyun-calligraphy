@@ -2,8 +2,8 @@
  * MoYun Calligraphy Service Worker (Versioned Offline Shell + Bounded Glyph Cache)
  */
 
-const SHELL_CACHE = "moyun-shell-v2";
-const DATA_CACHE = "moyun-data-v2";
+const SHELL_CACHE = "moyun-shell-v3";
+const DATA_CACHE = "moyun-data-v3";
 const GLYPH_CACHE = "moyun-glyphs-v2";
 const MAX_GLYPH_ENTRIES = 600;
 

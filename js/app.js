@@ -1402,6 +1402,14 @@
     const list = $("wishFeedList");
     list.innerHTML = "";
 
+    if (!combined.length) {
+      const emptyMsg =
+        app.wishFilter === "all"
+          ? "暂无公开心愿，快来左侧许下社团的第一条心愿吧 ✨"
+          : "当前状态分类下暂无心愿。";
+      list.innerHTML = `<div class="wish-card"><div class="empty-state" style="width:100%; padding:24px 8px;">${emptyMsg}</div></div>`;
+    }
+
     combined.forEach((item) => {
       const isVoted = voted.has(item.id);
       const count = item.votes + (isVoted && !item.isGithub ? 1 : 0);
