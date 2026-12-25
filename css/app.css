@@ -1219,6 +1219,110 @@ code {
 .zoom-modal-body { padding: 18px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .zoom-canvas-box { width: min(320px, 78vw); height: min(320px, 78vw); border-radius: 10px; overflow: hidden; display: flex; align-items: center; justify-content: center; }
 
+/* ==================== Easter Egg Red-Gold Fu Certificate ==================== */
+.egg-card {
+  background: linear-gradient(155deg, #b82118 0%, #8f1610 100%);
+  border: 2px solid #e6be6a;
+  color: #fff6e0;
+  padding: 12px;
+  position: relative;
+}
+.egg-close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  color: rgba(255, 240, 204, 0.85);
+  z-index: 2;
+}
+.egg-close:hover { background: rgba(255, 255, 255, 0.14); color: #fff; }
+.egg-inner {
+  border: 1.5px solid rgba(235, 196, 108, 0.7);
+  border-radius: 9px;
+  padding: 22px 18px 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  background-image: radial-gradient(rgba(246, 212, 122, 0.22) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+.egg-badge {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  color: #fce29d;
+  background: rgba(0, 0, 0, 0.2);
+  border: 1px solid rgba(246, 212, 122, 0.45);
+  padding: 4px 12px;
+  border-radius: 99px;
+}
+.egg-fu-square {
+  width: 132px;
+  height: 132px;
+  margin: 10px 0 6px;
+  background: #c8281e;
+  border: 2.5px solid #ecc673;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32), inset 0 0 0 3px rgba(236, 198, 115, 0.32);
+  transform: rotate(45deg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.egg-fu-square img {
+  width: 82%;
+  height: 82%;
+  object-fit: contain;
+  transform: rotate(-45deg);
+  mix-blend-mode: multiply;
+}
+.egg-headline {
+  margin: 8px 0 0;
+  font-size: 18px;
+  line-height: 1.45;
+  color: #fff6dc;
+  font-weight: 700;
+}
+.egg-rank-num {
+  display: inline-block;
+  margin: 0 4px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: #f6cf71;
+  color: #7c110b;
+  font-size: 23px;
+  font-weight: 800;
+  vertical-align: baseline;
+}
+.egg-reward {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #ffe39e;
+  background: rgba(0, 0, 0, 0.22);
+  padding: 9px 14px;
+  border-radius: 8px;
+  line-height: 1.5;
+}
+.egg-meta {
+  font-size: 11.5px;
+  color: rgba(255, 236, 194, 0.82);
+  font-family: Consolas, "Microsoft YaHei", monospace;
+  line-height: 1.5;
+}
+.egg-btn {
+  width: 100%;
+  margin-top: 4px;
+  background: #f5cd6d;
+  color: #7c110b;
+  border: none;
+  padding: 10px 16px;
+  font-size: 14px;
+  font-weight: 800;
+}
+.egg-btn:hover { background: #ffda82; }
+
 .empty-state { padding: 36px 16px; text-align: center; color: var(--ink-muted); font-size: 13.5px; }
 
 .toast {

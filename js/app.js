@@ -21,6 +21,7 @@
     "zoomGlyphModal",
     "saveImageModal",
     "mobileToolsModal",
+    "easterEggModal",
   ];
 
   const app = {
@@ -82,6 +83,7 @@
     issuesSource: "snapshot", // snapshot | live
     issuesInFlight: null,
     wishFilter: "all",
+    eggInFlight: null,
   };
 
   function showToast(msg, durationMs = 2900) {
@@ -1596,6 +1598,88 @@
     }
   }
 
+  // ==================== 心愿单领福彩蛋（全局原子计数 + 本机去重防刷） ====================
+  const EGG_STORAGE_KEY = "moyun_egg_fu_v1";
+  const EGG_COUNTER_URL = "https://abacus.jasoncameron.dev/hit/prince-7777-moyun-calligraphy/wish-fu-egg-v1";
+
+  function makeEggVoucherCode(rank, ts) {
+    let h = 2166136261;
+    const s = `moyun-fu-${rank}-${ts}`;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    const hex = (h >>> 0).toString(16).toUpperCase().padStart(8, "0").slice(0, 4);
+    return `FU-${String(rank).padStart(3, "0")}-${hex}`;
+  }
+
+  async function renderEggFuGlyph() {
+    const img = $("eggFuImg");
+    if (!img || img.dataset.loaded === "1") return;
+    try {
+      await E.ensureMasterShard(0).catch(() => {});
+      const gid = E.pickDefaultGlyph("福", "ds:0", 0, []);
+      const { url } = await E.renderGlyphDataUrl(gid, 360, "bold", {});
+      img.src = url;
+      img.dataset.loaded = "1";
+    } catch (_) {}
+  }
+
+  async function triggerWishEasterEgg() {
+    $("easterEggModal").classList.remove("hidden");
+    renderEggFuGlyph();
+
+    // Check if this browser already claimed a rank (prevents inflating count on repeat clicks)
+    let saved = null;
+    try {
+      const raw = localStorage.getItem(EGG_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && Number.isInteger(parsed.rank) && parsed.rank > 0) saved = parsed;
+      }
+    } catch (_) {}
+
+    if (saved) {
+      $("eggRankText").innerHTML = `你是第 <span class="egg-rank-num">${saved.rank}</span> 个发现这个彩蛋的人！`;
+      $("eggMetaInfo").textContent = `领福编号：${saved.code} · 发现于 ${new Date(saved.ts).toLocaleString()}`;
+      return;
+    }
+
+    $("eggRankText").textContent = "正在查询全网有缘人序号…";
+    $("eggMetaInfo").textContent = "墨韵集字 · 书法社团特别福利";
+
+    if (!app.eggInFlight) {
+      app.eggInFlight = (async () => {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 7000);
+        try {
+          const resp = await fetch(EGG_COUNTER_URL, { cache: "no-store", signal: ctrl.signal });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const data = await resp.json();
+          const rank = Number(data?.value);
+          if (!Number.isInteger(rank) || rank <= 0) throw new Error("invalid rank");
+          const ts = Date.now();
+          const code = makeEggVoucherCode(rank, ts);
+          const rec = { rank, ts, code };
+          try { localStorage.setItem(EGG_STORAGE_KEY, JSON.stringify(rec)); } catch (_) {}
+          return rec;
+        } finally {
+          clearTimeout(timer);
+          app.eggInFlight = null;
+        }
+      })();
+    }
+
+    try {
+      const rec = await app.eggInFlight;
+      $("eggRankText").innerHTML = `你是第 <span class="egg-rank-num">${rec.rank}</span> 个发现这个彩蛋的人！`;
+      $("eggMetaInfo").textContent = `领福编号：${rec.code} · 发现于 ${new Date(rec.ts).toLocaleString()}`;
+    } catch (_) {
+      $("eggRankText").innerHTML = `恭喜发现隐藏彩蛋！（计数服务暂时离线）`;
+      $("eggMetaInfo").textContent = `请联网后再次选择此项锁定你的全网第 N 位专属序号 · ${new Date().toLocaleString()}`;
+    }
+  }
+
   // ==================== MODAL: 新建 / 编辑作品（支持批量多副对联） ====================
   function openWorkModal(work = null, preselectMasterId = null) {
     app.editingWorkId = work ? work.id : null;
@@ -2461,6 +2545,13 @@
     $("btnDownloadCurrentPng").addEventListener("click", handleDownloadCurrentPng);
 
     // Wishlist events
+    $("wishCategory").addEventListener("change", (e) => {
+      if (e.target.value === "easter_egg") {
+        triggerWishEasterEgg();
+        // Reset selector back cleanly so normal wish submission isn't affected
+        e.target.value = "碑帖字库";
+      }
+    });
     document.querySelectorAll("#wishFilterChips .chip").forEach((c) => {
       c.addEventListener("click", () => {
         app.wishFilter = c.dataset.wf;
@@ -2476,6 +2567,7 @@
     });
     $("btnSubmitGithubWish").addEventListener("click", () => {
       const cat = $("wishCategory").value;
+      if (cat === "easter_egg") { triggerWishEasterEgg(); return; }
       const title = $("wishTitle").value.trim();
       const desc = $("wishDesc").value.trim();
       if (!title) { showToast("请先填写心愿标题"); return; }
@@ -2487,6 +2579,7 @@
     });
     $("btnSaveLocalWish").addEventListener("click", async () => {
       const cat = $("wishCategory").value;
+      if (cat === "easter_egg") { triggerWishEasterEgg(); return; }
       const title = $("wishTitle").value.trim();
       const desc = $("wishDesc").value.trim();
       if (!title) { showToast("请先填写心愿标题"); return; }

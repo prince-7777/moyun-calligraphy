@@ -471,6 +471,7 @@
               <option value="功能建议">新功能 / 界面优化建议</option>
               <option value="单字纠错">单字繁简 / 切图纠错</option>
               <option value="社团共建">我要贡献碑帖或代码</option>
+              <option value="easter_egg">🧧 神秘彩蛋 · 点这里看看？</option>
             </select>
           </label>
           <label class="form-field">
@@ -798,6 +799,24 @@
       <div class="modal-footer">
         <button class="btn btn-primary btn-sm" id="btnSaveImageDirect">直接下载 PNG</button>
         <button class="btn btn-ghost" data-close="saveImageModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: 心愿单领福彩蛋 ==================== -->
+  <div id="easterEggModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="easterEggModal"></div>
+    <div class="modal-card modal-sm egg-card">
+      <button class="icon-close egg-close" data-close="easterEggModal" aria-label="关闭">×</button>
+      <div class="egg-inner">
+        <div class="egg-badge">✨ 隐藏彩蛋已触发 ✨</div>
+        <div class="egg-fu-square">
+          <img id="eggFuImg" alt="名家真迹福字" />
+        </div>
+        <h3 class="egg-headline" id="eggRankText">正在查询全网有缘人序号…</h3>
+        <p class="egg-reward">凭此截图可以找楼主领取手写「福」字一张！</p>
+        <div class="egg-meta" id="eggMetaInfo">墨韵集字 · 书法社团特别福利</div>
+        <button class="btn egg-btn" data-close="easterEggModal">📸 截好图了，收下福气</button>
       </div>
     </div>
   </div>
