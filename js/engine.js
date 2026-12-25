@@ -183,10 +183,12 @@ window.MoYunEngine = (() => {
     return state.roadmap;
   }
 
-  async function loadIssuesSnapshot() {
+  async function loadIssuesSnapshot(bustCache = false) {
     try {
-      const snap = await fetchJson("./data/issues-snapshot.json");
-      return snap;
+      const url = bustCache ? `./data/issues-snapshot.json?t=${Date.now()}` : "./data/issues-snapshot.json";
+      const resp = await fetch(url, { cache: "no-cache" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return await resp.json();
     } catch (_) {
       return { updatedAt: null, issues: [] };
     }

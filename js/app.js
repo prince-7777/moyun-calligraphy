@@ -1440,8 +1440,8 @@
     if (cachedLive) {
       app.githubIssues = cachedLive;
       app.issuesSource = "live";
-    } else if (!app.githubIssues.length) {
-      const snap = await E.loadIssuesSnapshot();
+    } else {
+      const snap = await E.loadIssuesSnapshot(false);
       app.githubIssues = Array.isArray(snap.issues) ? snap.issues : [];
       app.issuesSnapshotUpdatedAt = snap.updatedAt || null;
       app.issuesSource = "snapshot";
@@ -1453,10 +1453,17 @@
     if (app.issuesInFlight) return app.issuesInFlight;
     const url = `https://api.github.com/repos/${S.GITHUB_OWNER}/${S.GITHUB_REPO}/issues?state=all&per_page=40`;
     app.issuesInFlight = (async () => {
+      // Always refresh the zero-rate-limit static snapshot first!
+      const snap = await E.loadIssuesSnapshot(true);
+      if (Array.isArray(snap.issues)) {
+        app.githubIssues = snap.issues;
+        app.issuesSnapshotUpdatedAt = snap.updatedAt || null;
+        app.issuesSource = "snapshot";
+      }
       try {
         const resp = await fetch(url, { headers: { Accept: "application/vnd.github+json" } });
         if (resp.status === 403 || resp.status === 429) {
-          showToast("GitHub 公共接口暂时达到校园网共享限流，已继续展示离线静态快照");
+          showToast("已刷新最新心愿快照（当前网络出口受 GitHub 匿名限流，新心愿约 20 秒后自动同步到快照）", 4500);
           return false;
         }
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -1469,7 +1476,7 @@
         }
         return false;
       } catch (_) {
-        showToast("实时拉取失败，当前展示静态快照数据");
+        showToast("已刷新静态心愿快照（实时接口暂不可达，不影响正常浏览）", 3800);
         return false;
       } finally {
         app.issuesInFlight = null;
