@@ -16,6 +16,12 @@ window.MoYunEngine = (() => {
     "https://raw.githubusercontent.com/neil-zt/calligraphy-community/master/",
   ];
 
+  const FONTSOURCE_MIRRORS = [
+    "https://cdn.jsdelivr.net/npm/@fontsource/",
+    "https://fastly.jsdelivr.net/npm/@fontsource/",
+    "https://gcore.jsdelivr.net/npm/@fontsource/",
+  ];
+
   const GOOGLE_FONT_MIRRORS = [
     "https://fonts.loli.net/css2?family=",
     "https://fonts.googleapis.com/css2?family=",
@@ -361,71 +367,115 @@ window.MoYunEngine = (() => {
     return { cls: "font", label: "字形", fullLabel: "字形" };
   }
 
-  // ==================== WebFont State Machine (Retryable, Never Falsely Loaded) ====================
-  async function ensureWebFont(masterId, onNotify = null) {
+  // ==================== WebFont State Machine (Subset-Aware & Retryable) ====================
+  function injectStylesheet(href, tagKey, timeoutMs = 8000) {
+    return new Promise((resolve) => {
+      const existing = document.querySelector(`link[data-wfcss="${tagKey}"]`);
+      if (existing) existing.remove();
+      const link = document.createElement("link");
+      link.rel = "stylesheet";
+      link.crossOrigin = "anonymous";
+      link.href = href;
+      link.dataset.wfcss = tagKey;
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      link.onload = () => finish(true);
+      link.onerror = () => finish(false);
+      document.head.appendChild(link);
+    });
+  }
+
+  async function ensureWebFont(masterId, ch = "", onNotify = null) {
     const m = state.masterMap[masterId];
     if (!m || m.sourceType !== "webfont") return true;
-    if (state.fontStatus.get(masterId) === "loaded") return true;
-    if (state.fontPromises.has(masterId)) return state.fontPromises.get(masterId);
 
-    state.fontStatus.set(masterId, "loading");
-    if (onNotify && m.fontUrl && m.fontUrl.includes("Dongpo")) {
-      onNotify(`正在加载「${m.label}」字库（约 7MB，首次加载后将自动缓存）…`);
+    // 1. Ensure base font file or @font-face CSS stylesheet is loaded
+    if (state.fontStatus.get(masterId) !== "loaded") {
+      if (!state.fontPromises.has(masterId)) {
+        state.fontStatus.set(masterId, "loading");
+        if (onNotify && m.fontUrl && m.fontUrl.includes("Dongpo")) {
+          onNotify(`正在加载「${m.label}」字库（约 7MB，首次加载后将自动缓存）…`);
+        }
+
+        const p = (async () => {
+          try {
+            if (m.fontUrl) {
+              const mirrors = [
+                m.fontUrl,
+                m.fontUrl.replace("cdn.jsdelivr.net", "fastly.jsdelivr.net"),
+                m.fontUrl.replace("cdn.jsdelivr.net", "gcore.jsdelivr.net"),
+              ];
+              for (const url of mirrors) {
+                try {
+                  const face = new FontFace(m.fontFamily, `url(${url})`);
+                  const loaded = await Promise.race([
+                    face.load(),
+                    new Promise((_, rej) => setTimeout(() => rej(new Error("font timeout")), 15000)),
+                  ]);
+                  document.fonts.add(loaded);
+                  state.fontStatus.set(masterId, "loaded");
+                  return true;
+                } catch (_) {}
+              }
+            } else if (m.fontsourcePkg || m.googleFont) {
+              const cssUrls = [];
+              if (m.fontsourcePkg) {
+                for (const base of FONTSOURCE_MIRRORS) {
+                  cssUrls.push(`${base}${m.fontsourcePkg}@5/index.css`);
+                }
+              }
+              if (m.googleFont) {
+                for (const base of GOOGLE_FONT_MIRRORS) {
+                  cssUrls.push(`${base}${m.googleFont}&display=swap`);
+                }
+              }
+              for (const href of cssUrls) {
+                const cssOk = await injectStylesheet(href, masterId, 7000);
+                if (!cssOk) continue;
+                // Verify stylesheet actually registered @font-face rules for this family
+                const probe = await Promise.race([
+                  document.fonts.load(`48px "${m.fontFamily}"`, ch || "春").then((f) => f.length > 0),
+                  new Promise((res) => setTimeout(() => res(false), 6000)),
+                ]);
+                if (probe) {
+                  state.fontStatus.set(masterId, "loaded");
+                  return true;
+                }
+              }
+            }
+            state.fontStatus.set(masterId, "failed");
+            return false;
+          } finally {
+            state.fontPromises.delete(masterId);
+          }
+        })();
+
+        state.fontPromises.set(masterId, p);
+      }
+      const baseOk = await state.fontPromises.get(masterId);
+      if (!baseOk) return false;
     }
 
-    const p = (async () => {
+    // 2. CRITICAL for unicode-range subset fonts (@fontsource / Google Fonts):
+    //    Canvas fillText() does NOT auto-fetch subsets, so explicitly load the exact character's subset!
+    if ((m.fontsourcePkg || m.googleFont) && ch) {
       try {
-        if (m.fontUrl) {
-          const mirrors = [
-            m.fontUrl,
-            m.fontUrl.replace("cdn.jsdelivr.net", "fastly.jsdelivr.net"),
-            m.fontUrl.replace("cdn.jsdelivr.net", "gcore.jsdelivr.net"),
-          ];
-          for (const url of mirrors) {
-            try {
-              const face = new FontFace(m.fontFamily, `url(${url})`);
-              const loaded = await Promise.race([
-                face.load(),
-                new Promise((_, rej) => setTimeout(() => rej(new Error("font timeout")), 15000)),
-              ]);
-              document.fonts.add(loaded);
-              state.fontStatus.set(masterId, "loaded");
-              return true;
-            } catch (_) {}
-          }
-        } else if (m.googleFont) {
-          for (const base of GOOGLE_FONT_MIRRORS) {
-            try {
-              const href = `${base}${m.googleFont}&display=swap`;
-              const existing = document.querySelector(`link[data-gf="${m.googleFont}"]`);
-              if (existing) existing.remove();
-              const link = document.createElement("link");
-              link.rel = "stylesheet";
-              link.href = href;
-              link.dataset.gf = m.googleFont;
-              document.head.appendChild(link);
-
-              const ok = await Promise.race([
-                document.fonts.load(`48px "${m.fontFamily}"`).then((faces) => faces.length > 0),
-                new Promise((res) => setTimeout(() => res(false), 5000)),
-              ]);
-              if (ok || document.fonts.check(`48px "${m.fontFamily}"`)) {
-                state.fontStatus.set(masterId, "loaded");
-                return true;
-              }
-            } catch (_) {}
-          }
-        }
-        state.fontStatus.set(masterId, "failed");
+        const faces = await Promise.race([
+          document.fonts.load(`48px "${m.fontFamily}"`, ch),
+          new Promise((res) => setTimeout(() => res([]), 6000)),
+        ]);
+        return faces.length > 0;
+      } catch (_) {
         return false;
-      } finally {
-        // Always release in-flight lock so subsequent attempts can retry cleanly
-        state.fontPromises.delete(masterId);
       }
-    })();
-
-    state.fontPromises.set(masterId, p);
-    return p;
+    }
+    return true;
   }
 
   // ==================== Bounded Concurrency CDN Queue + Abortable Timeout ====================
@@ -677,7 +727,36 @@ window.MoYunEngine = (() => {
     return outC;
   }
 
-  function renderFontToCanvas(fontCss, ch, targetSize, weight = "normal") {
+  // Detect whether a loaded WebFont actually contains a glyph for `ch` (prevents silent fallback to YaHei/Arial)
+  function fontHasGlyph(fontFamily, ch) {
+    const s = 48;
+    const renderProbe = (fontCss) => {
+      const c = document.createElement("canvas");
+      c.width = s;
+      c.height = s;
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, s, s);
+      ctx.font = `36px ${fontCss}`;
+      ctx.fillStyle = "#000000";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(ch, s / 2, s / 2);
+      const d = ctx.getImageData(0, 0, s, s).data;
+      c.width = 0;
+      return d;
+    };
+    const a = renderProbe(`"${fontFamily}", sans-serif`);
+    const b = renderProbe("sans-serif");
+    let diff = 0, inkA = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      if (a[i] < 220) inkA++;
+      if (Math.abs(a[i] - b[i]) > 25) diff++;
+    }
+    return inkA >= 8 && diff >= 12;
+  }
+
+  function renderFontToCanvas(fontCss, ch, targetSize, weight = "normal", strokeRatio = 0) {
     const outC = document.createElement("canvas");
     outC.width = targetSize;
     outC.height = targetSize;
@@ -691,7 +770,15 @@ window.MoYunEngine = (() => {
     ctx.fillStyle = "#000000";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(ch, targetSize / 2, targetSize / 2 + fontPx * 0.04);
+    const cy = targetSize / 2 + fontPx * 0.04;
+    if (strokeRatio > 0) {
+      ctx.strokeStyle = "#000000";
+      ctx.lineWidth = Math.max(1.2, targetSize * strokeRatio);
+      ctx.lineJoin = "round";
+      ctx.lineCap = "round";
+      ctx.strokeText(ch, targetSize / 2, cy);
+    }
+    ctx.fillText(ch, targetSize / 2, cy);
 
     const d = ctx.getImageData(0, 0, targetSize, targetSize).data;
     let x1 = targetSize, y1 = targetSize, x2 = 0, y2 = 0, ink = 0;
@@ -760,10 +847,17 @@ window.MoYunEngine = (() => {
       const [mid, ch] = gid.split("|");
       const m = state.masterMap[mid];
       if (m) {
-        const ok = await ensureWebFont(mid, onNotify);
-        if (ok) {
-          const c = renderFontToCanvas(`"${m.fontFamily}"`, ch, targetSize, weight);
-          if (c) return c;
+        const candidates = lookupKeys(ch);
+        const strokeRatio =
+          mid === "wf:jfzsk_seal"
+            ? (weight === "light" ? 0.008 : weight === "bold" ? 0.022 : 0.015)
+            : 0;
+        for (const cand of candidates) {
+          const ok = await ensureWebFont(mid, cand, onNotify);
+          if (ok && fontHasGlyph(m.fontFamily, cand)) {
+            const c = renderFontToCanvas(`"${m.fontFamily}"`, cand, targetSize, weight, strokeRatio);
+            if (c) return c;
+          }
         }
         const fb = renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', ch, targetSize, weight);
         if (fb) fb._isFallback = true;

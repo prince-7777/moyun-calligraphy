@@ -76,7 +76,7 @@ window.MoYunStore = (() => {
       masterId: "wf:jfzsk_seal",
       upper: "天泰地泰三阳泰",
       lower: "人和家和万事和",
-      banner: "吉庆平安",
+      banner: "吉祥如意",
       signature: "战国中山王篆",
       selections: {},
     },
