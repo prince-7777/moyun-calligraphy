@@ -1,0 +1,16 @@
+{
+  "name": "墨韵集字 · 开源书法社团集字与临摹工坊",
+  "short_name": "墨韵集字",
+  "description": "面向书法爱好者的开源五体集字、碑帖临摹、字典搜字与 A4 实寸打印工具",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f7f3ec",
+  "theme_color": "#b83b2a",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='36' fill='%23b83b2a'/%3E%3Crect x='14' y='14' width='164' height='164' rx='24' fill='none' stroke='%23ffffff' stroke-opacity='0.4' stroke-width='5'/%3E%3Ctext x='96' y='124' text-anchor='middle' fill='%23ffffff' font-family='serif' font-size='96' font-weight='bold'%3E墨%3C/text%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml"
+    }
+  ]
+}

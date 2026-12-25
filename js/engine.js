@@ -1,0 +1,1041 @@
+/**
+ * MoYun Calligraphy Core Engine (100% Client-Side)
+ * - Compact 138,500-glyph index & S<->T lookup
+ * - Multi-mirror CDN loader (jsDelivr -> Fastly -> Raw GitHub)
+ * - On-demand open-source WebFont loader (5 scripts)
+ * - High-DPI crisp B&W canvas enhancer (auto-invert, Otsu clean, optical balance, smooth SDF ramp)
+ * - Exact millimeter A4 layout planner + 300 DPI pure-JS PDF 1.4 generator
+ */
+
+window.MoYunEngine = (() => {
+  const CDN_MIRRORS = [
+    "https://cdn.jsdelivr.net/gh/neil-zt/calligraphy-community@master/",
+    "https://fastly.jsdelivr.net/gh/neil-zt/calligraphy-community@master/",
+    "https://raw.githubusercontent.com/neil-zt/calligraphy-community/master/",
+  ];
+
+  const GOOGLE_FONT_MIRRORS = [
+    "https://fonts.googleapis.com/css2?family=",
+    "https://fonts.loli.net/css2?family=",
+  ];
+
+  const state = {
+    ready: false,
+    styles: [],       // array of 19 raw folder names
+    chars: {},        // char -> { "0": ["53284", ...], ... }
+    t2s: {},          // trad -> simp
+    s2t: {},          // simp -> trad
+    masters: [],      // array from masters.json
+    masterMap: {},    // id -> master obj
+    masterworks: [],  // array from masterworks.json
+    roadmap: [],      // array from roadmap.json
+    loadedFonts: new Set(),
+    loadingFonts: new Map(),
+    rawImgCache: new Map(),      // urlKey -> Promise<HTMLImageElement>
+    enhancedCache: new Map(),    // `${gid}|${size}|${weight}` -> dataURL
+  };
+
+  async function loadAllData() {
+    if (state.ready) return state;
+    const [idx, s2t, masters, masterworks, roadmap] = await Promise.all([
+      fetch("./data/glyph-index.json").then((r) => r.json()),
+      fetch("./data/s2t.json").then((r) => r.json()),
+      fetch("./data/masters.json").then((r) => r.json()),
+      fetch("./data/masterworks.json").then((r) => r.json()),
+      fetch("./data/roadmap.json").then((r) => r.json()),
+    ]);
+    state.styles = idx.styles || [];
+    state.chars = idx.c || {};
+    state.t2s = s2t.t2s || {};
+    state.s2t = s2t.s2t || {};
+    state.masters = masters || [];
+    state.masterMap = Object.fromEntries(state.masters.map((m) => [m.id, m]));
+    state.masterworks = masterworks || [];
+    state.roadmap = roadmap || [];
+    state.ready = true;
+    return state;
+  }
+
+  function toSimp(ch) {
+    return state.t2s[ch] || ch;
+  }
+
+  function toTrad(ch) {
+    return state.s2t[ch] || ch;
+  }
+
+  function lookupKeys(ch) {
+    const out = [];
+    for (const k of [ch, toSimp(ch), toTrad(ch)]) {
+      if (k && !out.includes(k)) out.push(k);
+    }
+    return out;
+  }
+
+  function decodeFileName(code) {
+    return code.includes(".") ? code : `${code}.gif`;
+  }
+
+  /**
+   * Glyph ID conventions:
+   * - Authentic dataset: `ds:<styleIndex>|<indexChar>|<encodedFile>` (e.g. `ds:0|吉|53284`)
+   * - Open WebFont:      `wf:<masterIdShort>|<renderChar>` (e.g. `wf:dongpo_xingkai|吉`)
+   * - System Fallback:   `sys:<fontKind>|<renderChar>` (e.g. `sys:kai|線`)
+   * - Custom Upload:     `custom:<customId>` (resolved from store custom map)
+   */
+  function getMasterById(id) {
+    return state.masterMap[id] || state.masters[0];
+  }
+
+  function getAuthenticVariants(ch, styleIndex) {
+    const sid = String(styleIndex);
+    const out = [];
+    const seen = new Set();
+    for (const k of lookupKeys(ch)) {
+      const fns = state.chars[k]?.[sid];
+      if (!fns) continue;
+      for (const code of fns) {
+        const gid = `ds:${sid}|${k}|${code}`;
+        if (seen.has(gid)) continue;
+        seen.add(gid);
+        const master = state.masterMap[`ds:${sid}`];
+        out.push({
+          id: gid,
+          kind: "ds",
+          masterId: `ds:${sid}`,
+          label: master ? master.label : state.styles[styleIndex],
+          shortLabel: master ? master.name : state.styles[styleIndex],
+          script: master ? master.script : "",
+          char: k,
+          code,
+        });
+      }
+    }
+    return out;
+  }
+
+  function getAllVariantsForChar(ch, primaryMasterId = "ds:0", customList = []) {
+    const primary = getMasterById(primaryMasterId);
+    const primaryList = [];
+    const lineageList = [];
+    const otherAuthentic = [];
+    const webfontList = [];
+    const sysFallbackList = [];
+
+    // 1. Primary master
+    if (primary.sourceType === "authentic") {
+      primaryList.push(...getAuthenticVariants(ch, primary.styleIndex));
+    } else if (primary.sourceType === "webfont") {
+      const rch = primary.preferTrad ? toTrad(ch) : toSimp(ch);
+      primaryList.push({
+        id: `${primary.id}|${rch}`,
+        kind: "wf",
+        masterId: primary.id,
+        label: primary.label,
+        shortLabel: primary.name,
+        script: primary.script,
+        char: rch,
+      });
+    }
+
+    // 2. Lineage companions (authentic)
+    const lineageIds = new Set(primary.lineage || []);
+    lineageIds.delete(primary.id);
+    for (const lid of lineageIds) {
+      const m = state.masterMap[lid];
+      if (m && m.sourceType === "authentic") {
+        lineageList.push(...getAuthenticVariants(ch, m.styleIndex));
+      }
+    }
+
+    // 3. Remaining authentic masters
+    for (const m of state.masters) {
+      if (m.sourceType !== "authentic") continue;
+      if (m.id === primary.id || lineageIds.has(m.id)) continue;
+      otherAuthentic.push(...getAuthenticVariants(ch, m.styleIndex));
+    }
+
+    // 4. Open-source 5-script WebFonts
+    for (const m of state.masters) {
+      if (m.sourceType !== "webfont") continue;
+      const trad = toTrad(ch);
+      const simp = toSimp(ch);
+      const rch = m.preferTrad ? trad : simp;
+      webfontList.push({
+        id: `${m.id}|${rch}`,
+        kind: "wf",
+        masterId: m.id,
+        label: m.label,
+        shortLabel: m.name,
+        script: m.script,
+        char: rch,
+      });
+    }
+
+    // 5. System Kai / Xingkai fallback (guaranteed offline)
+    const trad = toTrad(ch);
+    const simp = toSimp(ch);
+    if (trad !== simp) {
+      sysFallbackList.push({ id: `sys:kai|${trad}`, kind: "sys", label: "系统楷体(繁·补齐)", shortLabel: "楷体补齐", char: trad });
+    }
+    sysFallbackList.push({ id: `sys:kai|${simp}`, kind: "sys", label: `系统楷体(${trad !== simp ? "简·" : ""}补齐)`, shortLabel: "楷体补齐", char: simp });
+
+    // 6. Custom user uploads matching this char
+    const customs = (customList || []).filter((x) => lookupKeys(ch).includes(x.char));
+
+    return {
+      char: ch,
+      primaryMaster: primary,
+      primary: primaryList,
+      lineage: lineageList,
+      others: otherAuthentic,
+      webfonts: webfontList,
+      custom: customs,
+      system: sysFallbackList,
+    };
+  }
+
+  function pickDefaultGlyph(ch, masterId = "ds:0", occurrenceIdx = 0, customList = []) {
+    const v = getAllVariantsForChar(ch, masterId, customList);
+    if (v.custom.length) return v.custom[0].id;
+    if (v.primary.length) return v.primary[occurrenceIdx % v.primary.length].id;
+    if (v.lineage.length) return v.lineage[occurrenceIdx % v.lineage.length].id;
+    if (v.others.length) return v.others[occurrenceIdx % v.others.length].id;
+    if (v.webfonts.length) return v.webfonts[0].id;
+    return v.system[0]?.id || `sys:kai|${ch}`;
+  }
+
+  function describeGlyph(gid) {
+    if (!gid) return { cls: "font", label: "未选", fullLabel: "未选" };
+    if (gid.startsWith("custom:")) return { cls: "custom", label: "自定义", fullLabel: "自定义传图" };
+    if (gid.startsWith("sys:")) return { cls: "font", label: "系统补齐", fullLabel: "系统楷体补齐" };
+    if (gid.startsWith("wf:")) {
+      const mid = gid.split("|")[0];
+      const m = state.masterMap[mid];
+      return {
+        cls: "wf",
+        label: m ? m.name : "开源字库",
+        fullLabel: m ? m.label : "开源字库",
+        script: m ? m.script : "",
+      };
+    }
+    if (gid.startsWith("ds:")) {
+      const sid = gid.slice(3).split("|")[0];
+      const m = state.masterMap[`ds:${sid}`];
+      return {
+        cls: "ds",
+        masterId: `ds:${sid}`,
+        label: m ? m.name : "名家",
+        fullLabel: m ? m.label : "历代真迹",
+        script: m ? m.script : "",
+      };
+    }
+    return { cls: "font", label: "字形", fullLabel: "字形" };
+  }
+
+  // ==================== On-Demand WebFont Loader ====================
+  async function ensureWebFont(masterId) {
+    const m = state.masterMap[masterId];
+    if (!m || m.sourceType !== "webfont") return true;
+    if (state.loadedFonts.has(masterId)) return true;
+    if (state.loadingFonts.has(masterId)) return state.loadingFonts.get(masterId);
+
+    const p = (async () => {
+      try {
+        if (m.fontUrl) {
+          const mirrors = [
+            m.fontUrl,
+            m.fontUrl.replace("cdn.jsdelivr.net", "fastly.jsdelivr.net"),
+          ];
+          for (const url of mirrors) {
+            try {
+              const face = new FontFace(m.fontFamily, `url(${url})`);
+              const loaded = await face.load();
+              document.fonts.add(loaded);
+              state.loadedFonts.add(masterId);
+              return true;
+            } catch (_) {}
+          }
+        } else if (m.googleFont) {
+          for (const base of GOOGLE_FONT_MIRRORS) {
+            try {
+              const href = `${base}${m.googleFont}&display=swap`;
+              if (!document.querySelector(`link[data-gf="${m.googleFont}"]`)) {
+                const link = document.createElement("link");
+                link.rel = "stylesheet";
+                link.href = href;
+                link.dataset.gf = m.googleFont;
+                document.head.appendChild(link);
+              }
+              await Promise.race([
+                document.fonts.load(`48px "${m.fontFamily}"`),
+                new Promise((res) => setTimeout(res, 4500)),
+              ]);
+              state.loadedFonts.add(masterId);
+              return true;
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+      return false;
+    })();
+
+    state.loadingFonts.set(masterId, p);
+    return p;
+  }
+
+  // ==================== Multi-Mirror Image Loader ====================
+  function loadImageUrl(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      const timer = setTimeout(() => reject(new Error("timeout")), 12000);
+      img.onload = () => {
+        clearTimeout(timer);
+        resolve(img);
+      };
+      img.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error("load error"));
+      };
+      img.src = url;
+    });
+  }
+
+  function loadAuthenticImage(styleIdx, idxChar, encodedFile) {
+    const styleName = state.styles[Number(styleIdx)];
+    const fn = decodeFileName(encodedFile);
+    const relPath = `${encodeURIComponent(styleName)}/${encodeURIComponent(idxChar)}/${encodeURIComponent(fn)}`;
+    if (state.rawImgCache.has(relPath)) return state.rawImgCache.get(relPath);
+
+    const p = (async () => {
+      let lastErr;
+      for (const mirror of CDN_MIRRORS) {
+        try {
+          return await loadImageUrl(mirror + relPath);
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      state.rawImgCache.delete(relPath);
+      throw lastErr || new Error("CDN load failed");
+    })();
+
+    state.rawImgCache.set(relPath, p);
+    return p;
+  }
+
+  // ==================== Crisp B&W Canvas Enhancer ====================
+  function computeOtsu(gray) {
+    const hist = new Uint32Array(256);
+    for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
+    const total = gray.length || 1;
+    let sumTotal = 0;
+    for (let t = 0; t < 256; t++) sumTotal += t * hist[t];
+    let sumB = 0, wB = 0, maxVar = -1, bestT = 128;
+    for (let t = 0; t < 256; t++) {
+      wB += hist[t];
+      if (!wB) continue;
+      const wF = total - wB;
+      if (!wF) break;
+      sumB += t * hist[t];
+      const mB = sumB / wB;
+      const mF = (sumTotal - sumB) / wF;
+      const v = wB * wF * (mB - mF) * (mB - mF);
+      if (v > maxVar) {
+        maxVar = v;
+        bestT = t;
+      }
+    }
+    return bestT;
+  }
+
+  function enhanceImageToCanvas(img, targetSize, weight = "normal", isCustom = false) {
+    const w = img.naturalWidth || img.width || 128;
+    const h = img.naturalHeight || img.height || 128;
+
+    // 1. Composite onto pure white canvas & extract grayscale
+    const rawC = document.createElement("canvas");
+    rawC.width = w;
+    rawC.height = h;
+    const rctx = rawC.getContext("2d", { willReadFrequently: true });
+    rctx.fillStyle = "#ffffff";
+    rctx.fillRect(0, 0, w, h);
+    rctx.drawImage(img, 0, 0, w, h);
+    const idata = rctx.getImageData(0, 0, w, h);
+    const px = idata.data;
+    const gray = new Uint8Array(w * h);
+    let minV = 255, maxV = 0;
+
+    for (let i = 0, j = 0; i < px.length; i += 4, j++) {
+      const g = Math.round(0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]);
+      gray[j] = g;
+      if (g < minV) minV = g;
+      if (g > maxV) maxV = g;
+    }
+
+    // 2. Auto-detect white-on-black stone rubbings from border pixels
+    let darkBorder = 0, borderTotal = 0;
+    for (let x = 0; x < w; x++) {
+      if (gray[x] < 128) darkBorder++;
+      if (gray[(h - 1) * w + x] < 128) darkBorder++;
+      borderTotal += 2;
+    }
+    for (let y = 0; y < h; y++) {
+      if (gray[y * w] < 128) darkBorder++;
+      if (gray[y * w + (w - 1)] < 128) darkBorder++;
+      borderTotal += 2;
+    }
+    if (darkBorder > borderTotal * 0.5) {
+      for (let i = 0; i < gray.length; i++) gray[i] = 255 - gray[i];
+      const oldMin = minV;
+      minV = 255 - maxV;
+      maxV = 255 - oldMin;
+    }
+
+    // 3. Normalize paper background
+    if (isCustom) {
+      const otsu = computeOtsu(gray);
+      const low = Math.max(0, otsu - 30);
+      const high = Math.min(255, otsu + 30);
+      const span = Math.max(10, high - low);
+      for (let i = 0; i < gray.length; i++) {
+        gray[i] = Math.max(0, Math.min(255, Math.round(((gray[i] - low) / span) * 255)));
+      }
+    } else if (maxV > minV + 10) {
+      const span = maxV - minV;
+      for (let i = 0; i < gray.length; i++) {
+        gray[i] = Math.round(((gray[i] - minV) / span) * 255);
+      }
+    }
+
+    // 4. Find tight ink bbox & optical ink density
+    let x1 = w, y1 = h, x2 = 0, y2 = 0, inkCount = 0;
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        if (gray[row + x] < 185) {
+          inkCount++;
+          if (x < x1) x1 = x;
+          if (x > x2) x2 = x;
+          if (y < y1) y1 = y;
+          if (y > y2) y2 = y;
+        }
+      }
+    }
+    if (x2 < x1 || y2 < y1) {
+      x1 = 0; y1 = 0; x2 = w - 1; y2 = h - 1;
+    }
+
+    const cw = x2 - x1 + 1;
+    const ch = y2 - y1 + 1;
+    const maxDim = Math.max(cw, ch);
+    const minDim = Math.min(cw, ch);
+    const inkDensity = inkCount / Math.max(1, cw * ch);
+
+    let fillRatio = 0.80;
+    if (maxDim > 0 && minDim / maxDim < 0.24) {
+      fillRatio = 0.72;
+    } else if (inkDensity > 0.42) {
+      fillRatio = Math.max(0.68, 0.80 - (inkDensity - 0.42) * 0.60);
+    }
+
+    // Write normalized grayscale back to cropped square canvas
+    const side = Math.max(16, Math.round(maxDim / fillRatio));
+    const sqC = document.createElement("canvas");
+    sqC.width = side;
+    sqC.height = side;
+    const sctx = sqC.getContext("2d");
+    sctx.fillStyle = "#ffffff";
+    sctx.fillRect(0, 0, side, side);
+
+    const cropC = document.createElement("canvas");
+    cropC.width = cw;
+    cropC.height = ch;
+    const cctx = cropC.getContext("2d");
+    const cimg = cctx.createImageData(cw, ch);
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const v = gray[(y1 + y) * w + (x1 + x)];
+        const o = (y * cw + x) * 4;
+        cimg.data[o] = v;
+        cimg.data[o + 1] = v;
+        cimg.data[o + 2] = v;
+        cimg.data[o + 3] = 255;
+      }
+    }
+    cctx.putImageData(cimg, 0, 0);
+    sctx.drawImage(cropC, Math.floor((side - cw) / 2), Math.floor((side - ch) / 2));
+
+    // 5. Smooth upscale + Gaussian blur + steep anti-aliased ink ramp
+    const outC = document.createElement("canvas");
+    outC.width = targetSize;
+    outC.height = targetSize;
+    const octx = outC.getContext("2d", { willReadFrequently: true });
+    octx.fillStyle = "#ffffff";
+    octx.fillRect(0, 0, targetSize, targetSize);
+    octx.imageSmoothingEnabled = true;
+    octx.imageSmoothingQuality = "high";
+
+    const scale = targetSize / Math.max(1, side);
+    if (scale > 1.25 && "filter" in octx) {
+      const radius = Math.min(Math.max(0.9, scale * 0.44), targetSize / 155);
+      octx.filter = `blur(${radius.toFixed(2)}px)`;
+    }
+    octx.drawImage(sqC, 0, 0, targetSize, targetSize);
+    octx.filter = "none";
+
+    const odata = octx.getImageData(0, 0, targetSize, targetSize);
+    const op = odata.data;
+    const center = weight === "light" ? 106 : weight === "bold" ? 146 : 126;
+    const ramp = 24;
+    const lo = center - ramp / 2;
+    for (let i = 0; i < op.length; i += 4) {
+      const v = op[i];
+      const crisp = v <= lo ? 0 : v >= lo + ramp ? 255 : Math.round(((v - lo) / ramp) * 255);
+      op[i] = crisp;
+      op[i + 1] = crisp;
+      op[i + 2] = crisp;
+      op[i + 3] = 255;
+    }
+    octx.putImageData(odata, 0, 0);
+    return outC;
+  }
+
+  function renderFontToCanvas(fontCss, ch, targetSize, weight = "normal") {
+    const outC = document.createElement("canvas");
+    outC.width = targetSize;
+    outC.height = targetSize;
+    const ctx = outC.getContext("2d", { willReadFrequently: true });
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, targetSize, targetSize);
+
+    const fontPx = Math.round(targetSize * 0.76);
+    const fw = weight === "bold" ? "700" : "400";
+    ctx.font = `${fw} ${fontPx}px ${fontCss}`;
+    ctx.fillStyle = "#000000";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(ch, targetSize / 2, targetSize / 2 + fontPx * 0.04);
+
+    // Check ink pixels & re-center optically
+    const d = ctx.getImageData(0, 0, targetSize, targetSize).data;
+    let x1 = targetSize, y1 = targetSize, x2 = 0, y2 = 0, ink = 0;
+    for (let y = 0; y < targetSize; y++) {
+      for (let x = 0; x < targetSize; x++) {
+        if (d[(y * targetSize + x) * 4] < 200) {
+          ink++;
+          if (x < x1) x1 = x;
+          if (x > x2) x2 = x;
+          if (y < y1) y1 = y;
+          if (y > y2) y2 = y;
+        }
+      }
+    }
+    if (ink < 16) return null; // glyph missing in font!
+
+    // Center tightly at ~78% cell size
+    const cw = x2 - x1 + 1;
+    const chH = y2 - y1 + 1;
+    const maxDim = Math.max(cw, chH);
+    const scale = (targetSize * 0.78) / Math.max(1, maxDim);
+    const dw = Math.round(cw * scale);
+    const dh = Math.round(chH * scale);
+
+    const finC = document.createElement("canvas");
+    finC.width = targetSize;
+    finC.height = targetSize;
+    const fctx = finC.getContext("2d");
+    fctx.fillStyle = "#ffffff";
+    fctx.fillRect(0, 0, targetSize, targetSize);
+    fctx.imageSmoothingEnabled = true;
+    fctx.imageSmoothingQuality = "high";
+    fctx.drawImage(outC, x1, y1, cw, chH, Math.floor((targetSize - dw) / 2), Math.floor((targetSize - dh) / 2), dw, dh);
+    return finC;
+  }
+
+  async function renderGlyphToCanvas(gid, targetSize = 240, weight = "normal", customStoreMap = {}) {
+    if (!gid) {
+      return renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', "字", targetSize, weight);
+    }
+
+    if (gid.startsWith("ds:")) {
+      const [sid, idxChar, code] = gid.slice(3).split("|");
+      try {
+        const img = await loadAuthenticImage(sid, idxChar, code);
+        return enhanceImageToCanvas(img, targetSize, weight, false);
+      } catch (_) {
+        return renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', idxChar || "字", targetSize, weight);
+      }
+    }
+
+    if (gid.startsWith("custom:")) {
+      const dataUrl = customStoreMap[gid]?.dataUrl;
+      if (dataUrl) {
+        const img = await loadImageUrl(dataUrl);
+        return enhanceImageToCanvas(img, targetSize, weight, true);
+      }
+    }
+
+    if (gid.startsWith("wf:")) {
+      const [mid, ch] = gid.split("|");
+      const m = state.masterMap[mid];
+      if (m) {
+        await ensureWebFont(mid);
+        const c = renderFontToCanvas(`"${m.fontFamily}"`, ch, targetSize, weight);
+        if (c) return c;
+        // Fallback if character missing in specialized seal font
+        const fallback = renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', ch, targetSize, weight);
+        if (fallback) return fallback;
+      }
+    }
+
+    if (gid.startsWith("sys:")) {
+      const [, ch] = gid.split("|");
+      return (
+        renderFontToCanvas('"STXingkai","KaiTi","STKaiti","Kaiti SC","Songti SC",serif', ch, targetSize, weight) ||
+        renderFontToCanvas("serif", ch, targetSize, weight)
+      );
+    }
+
+    return renderFontToCanvas('"KaiTi","STKaiti",serif', gid.slice(0, 1) || "字", targetSize, weight);
+  }
+
+  async function renderGlyphDataUrl(gid, size = 240, weight = "normal", customStoreMap = {}) {
+    const key = `${gid}|${size}|${weight}`;
+    if (!gid.startsWith("custom:") && state.enhancedCache.has(key)) {
+      return state.enhancedCache.get(key);
+    }
+    const canvas = await renderGlyphToCanvas(gid, size, weight, customStoreMap);
+    const url = canvas.toDataURL("image/png");
+    if (!gid.startsWith("custom:")) {
+      if (state.enhancedCache.size > 900) {
+        const firstKey = state.enhancedCache.keys().next().value;
+        state.enhancedCache.delete(firstKey);
+      }
+      state.enhancedCache.set(key, url);
+    }
+    return url;
+  }
+
+  // ==================== Exact Millimeter A4 Layout & 300 DPI PDF 1.4 ====================
+  function extractWorkSlots(work, customList = []) {
+    const slots = [];
+    const masterId = work.masterId || "ds:0";
+    const selections = work.selections || {};
+    const charCounts = {};
+
+    const addPart = (part, partName, text) => {
+      const clean = (text || "").replace(/\s+/g, "");
+      let pos = 0;
+      for (let i = 0; i < [...clean].length; i++) {
+        const ch = [...clean][i];
+        // Skip common punctuation for calligraphy brush practice
+        if (/[，。、；：！？“”‘’（）《》【】—…,.!?;:()\[\]]/.test(ch)) continue;
+        pos++;
+        const occ = charCounts[ch] || 0;
+        charCounts[ch] = occ + 1;
+        const slotKey = `${part}:${i}`;
+        const gid = selections[slotKey] || pickDefaultGlyph(ch, masterId, occ, customList);
+        slots.push({
+          workId: work.id,
+          workTitle: work.title,
+          part,
+          partName,
+          partPos: pos,
+          slotKey,
+          char: ch,
+          gid,
+        });
+      }
+    };
+
+    if (work.format === "couplet") {
+      addPart("upper", "上", work.upper || "");
+      addPart("lower", "下", work.lower || "");
+      addPart("banner", "横", work.banner || "");
+    } else {
+      const lines = Array.isArray(work.lines)
+        ? work.lines
+        : String(work.text || "").split(/\r?\n/).filter((l) => l.trim());
+      lines.forEach((line, li) => addPart(`line${li}`, `行${li + 1}`, line));
+    }
+    return slots;
+  }
+
+  function computePrintPlan(works, printSettings, customList = []) {
+    const ps = {
+      cell_mm: 92,
+      margin_mm: 7,
+      gap_mm: 2,
+      orientation: "auto",
+      grid_style: "mi",
+      pack_mode: "per_work",
+      ink_weight: "normal",
+      show_labels: true,
+      selected_work_ids: works.map((w) => w.id),
+      ...printSettings,
+    };
+
+    const cellMm = Math.max(40, Math.min(185, Number(ps.cell_mm) || 92));
+    const marginMm = Math.max(4, Math.min(20, Number(ps.margin_mm) || 7));
+    const gapMm = Math.max(0, Math.min(12, Number(ps.gap_mm) || 2));
+
+    const fit = (pw, ph) => {
+      const cols = Math.max(1, Math.floor((pw - 2 * marginMm + gapMm + 1e-6) / (cellMm + gapMm)));
+      const rows = Math.max(1, Math.floor((ph - 2 * marginMm + gapMm + 1e-6) / (cellMm + gapMm)));
+      return { pw, ph, cols, rows, cap: cols * rows };
+    };
+
+    const pFit = fit(210, 297);
+    const lFit = fit(297, 210);
+    let chosen;
+    let resolvedOrient;
+    if (ps.orientation === "portrait") {
+      chosen = pFit; resolvedOrient = "portrait";
+    } else if (ps.orientation === "landscape") {
+      chosen = lFit; resolvedOrient = "landscape";
+    } else if (lFit.cap > pFit.cap) {
+      chosen = lFit; resolvedOrient = "landscape";
+    } else {
+      chosen = pFit; resolvedOrient = "portrait";
+    }
+
+    const effCellMm = Math.min(cellMm, Math.min(chosen.pw - 2 * marginMm, chosen.ph - 2 * marginMm));
+    const selSet = new Set(ps.selected_work_ids || works.map((w) => w.id));
+    const activeWorks = works.filter((w) => selSet.has(w.id));
+
+    const workStreams = activeWorks.map((w, wi) => {
+      const slots = extractWorkSlots(w, customList).map((s) => ({
+        ...s,
+        tag: activeWorks.length > 1 ? `作${wi + 1}·${s.partName}${s.partPos}` : `${s.partName}${s.partPos}`,
+      }));
+      return { work: w, items: slots };
+    });
+
+    const pages = [];
+    const perPage = chosen.cap;
+
+    if (ps.pack_mode === "per_work") {
+      for (const { work, items } of workStreams) {
+        for (let i = 0; i < items.length; i += perPage) {
+          pages.push({ subtitle: work.title, items: items.slice(i, i + perPage) });
+        }
+      }
+    } else if (ps.pack_mode === "dedup") {
+      const map = new Map();
+      const deduped = [];
+      for (const { items } of workStreams) {
+        for (const it of items) {
+          if (!map.has(it.gid)) {
+            const entry = { char: it.char, gid: it.gid, tags: [it.tag] };
+            map.set(it.gid, entry);
+            deduped.push(entry);
+          } else {
+            map.get(it.gid).tags.push(it.tag);
+          }
+        }
+      }
+      const flat = deduped.map((e) => ({
+        char: e.char,
+        gid: e.gid,
+        tag: e.tags.slice(0, 2).join("/") + (e.tags.length > 2 ? ` 等${e.tags.length}处` : ""),
+      }));
+      for (let i = 0; i < flat.length; i += perPage) {
+        pages.push({ subtitle: "去重省纸精练版", items: flat.slice(i, i + perPage) });
+      }
+    } else {
+      const flat = workStreams.flatMap((x) => x.items);
+      for (let i = 0; i < flat.length; i += perPage) {
+        pages.push({ subtitle: "紧密连排打印版", items: flat.slice(i, i + perPage) });
+      }
+    }
+
+    const totalRaw = workStreams.reduce((a, b) => a + b.items.length, 0);
+    const totalPlaced = pages.reduce((a, b) => a + b.items.length, 0);
+    const fullUtil = Math.min(100, ((perPage * effCellMm * effCellMm) / (chosen.pw * chosen.ph)) * 100);
+    const avgUtil = pages.length
+      ? Math.min(100, ((totalPlaced * effCellMm * effCellMm) / (pages.length * chosen.pw * chosen.ph)) * 100)
+      : 0;
+
+    return {
+      settings: { ...ps, cell_mm: effCellMm, margin_mm: marginMm, gap_mm: gapMm, orientation: resolvedOrient },
+      page_w_mm: chosen.pw,
+      page_h_mm: chosen.ph,
+      cols: chosen.cols,
+      rows: chosen.rows,
+      per_page: perPage,
+      total_raw_chars: totalRaw,
+      total_placed_chars: totalPlaced,
+      total_pages: pages.length,
+      full_page_util_pct: Number(fullUtil.toFixed(1)),
+      avg_util_pct: Number(avgUtil.toFixed(1)),
+      pages,
+    };
+  }
+
+  function drawGuide(ctx, x0, y0, side, style, dpi) {
+    if (style === "none") return;
+    const bw = Math.max(1, dpi / 150);
+    const gw = Math.max(1, dpi / 240);
+    const dash = Math.max(4, dpi / 24);
+
+    ctx.save();
+    ctx.strokeStyle = "#969696";
+    ctx.lineWidth = bw;
+    ctx.setLineDash([]);
+    ctx.strokeRect(x0, y0, side, side);
+
+    if (style !== "box") {
+      ctx.strokeStyle = "#b8b8b8";
+      ctx.lineWidth = gw;
+      ctx.setLineDash([dash, dash * 0.85]);
+      ctx.beginPath();
+      if (style === "tian" || style === "mi") {
+        ctx.moveTo(x0 + side / 2, y0);
+        ctx.lineTo(x0 + side / 2, y0 + side);
+        ctx.moveTo(x0, y0 + side / 2);
+        ctx.lineTo(x0 + side, y0 + side / 2);
+      }
+      if (style === "mi") {
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x0 + side, y0 + side);
+        ctx.moveTo(x0 + side, y0);
+        ctx.lineTo(x0, y0 + side);
+      } else if (style === "jiu") {
+        for (const k of [1, 2]) {
+          const d = (side * k) / 3;
+          ctx.moveTo(x0 + d, y0); ctx.lineTo(x0 + d, y0 + side);
+          ctx.moveTo(x0, y0 + d); ctx.lineTo(x0 + side, y0 + d);
+        }
+      } else if (style === "hui") {
+        // 回宫格: inner golden rectangle ~56% width x 72% height + subtle center cross
+        const iw = side * 0.56;
+        const ih = side * 0.72;
+        ctx.strokeRect(x0 + (side - iw) / 2, y0 + (side - ih) / 2, iw, ih);
+        ctx.moveTo(x0 + side / 2, y0); ctx.lineTo(x0 + side / 2, y0 + side);
+        ctx.moveTo(x0, y0 + side / 2); ctx.lineTo(x0 + side, y0 + side / 2);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function tintGlyphCanvas(srcCanvas, inkMode = "black") {
+    if (!inkMode || inkMode === "black") return srcCanvas;
+    const c = document.createElement("canvas");
+    c.width = srcCanvas.width;
+    c.height = srcCanvas.height;
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(srcCanvas, 0, 0);
+    const id = ctx.getImageData(0, 0, c.width, c.height);
+    const d = id.data;
+    if (inkMode === "trace_gray") {
+      // 30% soft gray for ink-saving tracing copybook
+      for (let i = 0; i < d.length; i += 4) {
+        const ink = 255 - d[i];
+        const v = Math.round(255 - ink * 0.30);
+        d[i] = v; d[i + 1] = v; d[i + 2] = v;
+      }
+    } else if (inkMode === "trace_red") {
+      // Traditional cinnabar red tracing copybook
+      for (let i = 0; i < d.length; i += 4) {
+        const t = (255 - d[i]) / 255;
+        d[i] = Math.round(255 - t * (255 - 218));
+        d[i + 1] = Math.round(255 - t * (255 - 120));
+        d[i + 2] = Math.round(255 - t * (255 - 110));
+      }
+    } else if (inkMode === "overlay_red") {
+      // Transparent background + vivid vermilion red strokes for photo overlay alignment
+      for (let i = 0; i < d.length; i += 4) {
+        const ink = 255 - d[i];
+        d[i] = 217;
+        d[i + 1] = 48;
+        d[i + 2] = 37;
+        d[i + 3] = ink;
+      }
+    }
+    ctx.putImageData(id, 0, 0);
+    return c;
+  }
+
+  /** Convert a user-taken photo of their handwriting into transparent red strokes for overlay comparison */
+  async function extractUserPhotoOverlay(dataUrl, size = 600) {
+    const img = await loadImageUrl(dataUrl);
+    const bw = enhanceImageToCanvas(img, size, "normal", true);
+    const red = tintGlyphCanvas(bw, "overlay_red");
+    return red.toDataURL("image/png");
+  }
+
+  async function renderA4PageCanvas(plan, pageIdx, dpi = 300, customStoreMap = {}) {
+    const s = plan.settings;
+    const inkMode = s.ink_mode || "black";
+    const pxPerMm = dpi / 25.4;
+    const pw = Math.round(plan.page_w_mm * pxPerMm);
+    const ph = Math.round(plan.page_h_mm * pxPerMm);
+    const cellPx = Math.round(s.cell_mm * pxPerMm);
+    const gapPx = Math.round(s.gap_mm * pxPerMm);
+    const marginPx = Math.round(s.margin_mm * pxPerMm);
+
+    const gridW = plan.cols * cellPx + (plan.cols - 1) * gapPx;
+    const gridH = plan.rows * cellPx + (plan.rows - 1) * gapPx;
+    const ox = Math.floor((pw - gridW) / 2);
+    const idealY = Math.floor((ph - gridH) / 2);
+    const footerReserve = Math.max(Math.round(3.5 * pxPerMm), Math.round(dpi * 0.14));
+    const oy =
+      ph - (idealY + gridH) < footerReserve + marginPx * 0.5
+        ? Math.max(Math.round(marginPx * 0.75), ph - gridH - footerReserve - Math.round(marginPx * 0.5))
+        : idealY;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = pw;
+    canvas.height = ph;
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, pw, ph);
+
+    const items = plan.pages[pageIdx]?.items || [];
+    const renderedGlyphs = await Promise.all(
+      items.map(async (it) => {
+        const raw = await renderGlyphToCanvas(it.gid, cellPx, s.ink_weight, customStoreMap);
+        return tintGlyphCanvas(raw, inkMode);
+      })
+    );
+
+    const labelPx = Math.max(11, Math.round(dpi * 0.095));
+    const padLbl = Math.max(4, Math.round(dpi * 0.04));
+
+    items.forEach((it, i) => {
+      const r = Math.floor(i / plan.cols);
+      const c = i % plan.cols;
+      const x0 = ox + c * (cellPx + gapPx);
+      const y0 = oy + r * (cellPx + gapPx);
+
+      drawGuide(ctx, x0, y0, cellPx, s.grid_style, dpi);
+
+      // Multiply blend keeps gray guide lines cleanly behind pure white background of glyph
+      ctx.save();
+      ctx.globalCompositeOperation = "multiply";
+      ctx.drawImage(renderedGlyphs[i], x0, y0, cellPx, cellPx);
+      ctx.restore();
+
+      if (s.show_labels) {
+        ctx.save();
+        ctx.font = `${labelPx}px "PingFang SC","Microsoft YaHei",sans-serif`;
+        ctx.fillStyle = "#888888";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "top";
+        ctx.fillText(`${it.tag} ${it.char}`, x0 + padLbl, y0 + padLbl);
+        ctx.restore();
+      }
+    });
+
+    // Bottom centered footer
+    const footPx = Math.max(10, Math.round(dpi * 0.082));
+    const footTxt = `第 ${pageIdx + 1} / ${plan.total_pages} 页 · 每格 ${(s.cell_mm / 10).toFixed(1)}×${(s.cell_mm / 10).toFixed(1)} cm · 打印请选100%实际大小`;
+    ctx.save();
+    ctx.font = `${footPx}px "PingFang SC","Microsoft YaHei",sans-serif`;
+    ctx.fillStyle = "#909090";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    const fy = Math.min(ph - footPx - Math.max(4, Math.round(dpi * 0.04)), oy + gridH + Math.max(3, Math.round(dpi * 0.03)));
+    ctx.fillText(footTxt, pw / 2, fy);
+    ctx.restore();
+
+    return canvas;
+  }
+
+  /**
+   * Zero-dependency Pure-JS PDF 1.4 Generator wrapping 300 DPI JPEG A4 pages
+   * Exact physical dimensions: 210x297mm = 595.28 x 841.89 pt
+   */
+  async function exportA4PdfBlob(plan, customStoreMap = {}, onProgress = null) {
+    const encoder = new TextEncoder();
+    const parts = [];
+    const offsets = [0];
+    let byteLen = 0;
+
+    const pushBytes = (u8) => {
+      parts.push(u8);
+      byteLen += u8.length;
+    };
+    const pushStr = (s) => pushBytes(encoder.encode(s));
+
+    const addObj = (id, bodyStr, binaryStream = null) => {
+      offsets[id] = byteLen;
+      if (binaryStream) {
+        pushStr(`${id} 0 obj\n${bodyStr}\nstream\n`);
+        pushBytes(binaryStream);
+        pushStr(`\nendstream\nendobj\n`);
+      } else {
+        pushStr(`${id} 0 obj\n${bodyStr}\nendobj\n`);
+      }
+    };
+
+    pushStr("%PDF-1.4\n%\xFF\xFF\xFF\xFF\n");
+
+    const n = plan.total_pages;
+    const isLand = plan.settings.orientation === "landscape";
+    const ptW = isLand ? 841.89 : 595.28;
+    const ptH = isLand ? 595.28 : 841.89;
+
+    // Objects: 1=Catalog, 2=Pages, per page i: (3+3i)=Page, (4+3i)=Contents, (5+3i)=Image
+    const pageIds = [];
+    for (let i = 0; i < n; i++) pageIds.push(3 + 3 * i);
+
+    addObj(1, `<< /Type /Catalog /Pages 2 0 R >>`);
+    addObj(2, `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${n} >>`);
+
+    for (let i = 0; i < n; i++) {
+      if (onProgress) onProgress(i + 1, n);
+      const canvas = await renderA4PageCanvas(plan, i, 300, customStoreMap);
+      const jpgBlob = await new Promise((res) => canvas.toBlob(res, "image/jpeg", 0.92));
+      const jpgU8 = new Uint8Array(await jpgBlob.arrayBuffer());
+
+      const pageObjId = 3 + 3 * i;
+      const contentObjId = 4 + 3 * i;
+      const imgObjId = 5 + 3 * i;
+
+      const contentStr = `q\n${ptW.toFixed(2)} 0 0 ${ptH.toFixed(2)} 0 0 cm\n/Im0 Do\nQ\n`;
+      addObj(
+        pageObjId,
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${ptW.toFixed(2)} ${ptH.toFixed(2)}] /Resources << /XObject << /Im0 ${imgObjId} 0 R >> >> /Contents ${contentObjId} 0 R >>`
+      );
+      addObj(contentObjId, `<< /Length ${contentStr.length} >>\nstream\n${contentStr}endstream`);
+      addObj(
+        imgObjId,
+        `<< /Type /XObject /Subtype /Image /Width ${canvas.width} /Height ${canvas.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpgU8.length} >>`,
+        jpgU8
+      );
+    }
+
+    const totalObjs = 2 + 3 * n;
+    const xrefPos = byteLen;
+    pushStr(`xref\n0 ${totalObjs + 1}\n0000000000 65535 f \n`);
+    for (let id = 1; id <= totalObjs; id++) {
+      pushStr(String(offsets[id]).padStart(10, "0") + " 00000 n \n");
+    }
+    pushStr(`trailer\n<< /Size ${totalObjs + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`);
+    return new Blob(parts, { type: "application/pdf" });
+  }
+
+  return {
+    state,
+    loadAllData,
+    toSimp,
+    toTrad,
+    lookupKeys,
+    getMasterById,
+    getAllVariantsForChar,
+    pickDefaultGlyph,
+    describeGlyph,
+    ensureWebFont,
+    renderGlyphToCanvas,
+    renderGlyphDataUrl,
+    extractUserPhotoOverlay,
+    extractWorkSlots,
+    computePrintPlan,
+    renderA4PageCanvas,
+    exportA4PdfBlob,
+  };
+})();

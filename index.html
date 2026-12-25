@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="theme-color" content="#b83b2a" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>墨韵集字 · 开源五体书法集字、临摹与 A4 实寸打印工坊</title>
+  <link rel="stylesheet" href="./css/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand" id="brandHome" title="墨韵集字 · 开源书法社团工坊">
+      <div class="seal">墨韵</div>
+      <div class="brand-text">
+        <h1>墨韵集字</h1>
+        <p class="subtitle">五体 27 种开源名家字库 · 集字 · 临摹 · 叠字 · A4 实寸打印</p>
+      </div>
+    </div>
+
+    <nav class="mode-tabs" role="tablist">
+      <button class="tab-btn active" data-tab="editor">创作集字</button>
+      <button class="tab-btn" data-tab="gallery">碑帖名作</button>
+      <button class="tab-btn" data-tab="search">搜字字典</button>
+      <button class="tab-btn" data-tab="practice">专注临摹</button>
+      <button class="tab-btn" data-tab="print">A4 打印</button>
+      <button class="tab-btn" data-tab="wishlist">心愿单</button>
+    </nav>
+
+    <div class="topbar-right">
+      <button class="btn btn-ghost btn-sm" id="btnQuickRandom" title="随机看一幅经典碑帖或名联">🎲 随便看看</button>
+      <a class="btn btn-secondary btn-sm" id="btnGithubLink" href="https://github.com/prince-7777/moyun-calligraphy" target="_blank" rel="noopener">GitHub 开源</a>
+    </div>
+  </header>
+
+  <div id="bootOverlay" class="boot-overlay">
+    <div class="boot-card">
+      <div class="seal seal-lg">墨韵</div>
+      <h3>正在加载 13.8 万张历代名家真迹索引…</h3>
+      <p>纯前端开源运行 · 首次加载约 1~2 秒，之后缓存秒开</p>
+    </div>
+  </div>
+
+  <!-- ==================== TAB 1: 创作集字 ==================== -->
+  <main id="viewEditor" class="view active">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <h2>我的作品 <span id="workCount" class="count-pill">0</span></h2>
+        <button class="btn btn-primary btn-sm" id="btnNewWork">+ 新建作品</button>
+      </div>
+      <div class="work-list" id="workList"></div>
+      <div class="sidebar-footer">
+        <div class="sidebar-io-row">
+          <button class="btn btn-secondary btn-sm" id="btnImportJson">导入配置</button>
+          <button class="btn btn-secondary btn-sm" id="btnExportJson">导出备份</button>
+          <input type="file" id="importJsonInput" accept=".json" hidden />
+        </div>
+        <div class="tip-box">
+          点击任意单字即可切字形；数据存在本地浏览器，点「分享链接」可一键同步给平板或社友。
+        </div>
+      </div>
+    </aside>
+
+    <section class="workspace">
+      <div class="workspace-toolbar">
+        <div class="toolbar-left">
+          <h2 id="currentWorkTitle">—</h2>
+          <span id="currentWorkMasterTag" class="master-badge">—</span>
+          <button class="btn btn-ghost btn-sm" id="btnEditWork">编辑</button>
+          <button class="btn btn-ghost btn-sm" id="btnChangeAllMaster">换通篇书体</button>
+          <button class="btn btn-ghost btn-sm danger-text" id="btnDeleteWork">删除</button>
+        </div>
+        <div class="toolbar-right">
+          <div class="segmented" id="editorLayoutToggle">
+            <button class="seg-btn active" data-layout="traditional">竖排集字</button>
+            <button class="seg-btn" data-layout="grid">大字平铺</button>
+            <button class="seg-btn" data-layout="mount">🖼 装裱效果</button>
+          </div>
+          <label class="inline-check" id="editorGridWrap">
+            <input type="checkbox" id="toggleEditorGrid" checked />
+            <span>米字格</span>
+          </label>
+          <select id="editorWeightSelect" class="select-sm" title="墨色粗细">
+            <option value="light">墨细</option>
+            <option value="normal" selected>标准</option>
+            <option value="bold">墨浓</option>
+          </select>
+          <button class="btn btn-secondary btn-sm" id="btnShareWork">分享/同步</button>
+          <button class="btn btn-primary btn-sm" id="btnGoPractice">去大字临摹 →</button>
+        </div>
+      </div>
+
+      <!-- Mounting toolbar shown only in 装裱效果 mode -->
+      <div id="mountToolbar" class="mount-toolbar hidden">
+        <div class="mount-controls">
+          <label class="inline-field">
+            <span>纸色：</span>
+            <select id="mountPaperSelect" class="select-sm">
+              <option value="red_gold">万年红洒金（春联）</option>
+              <option value="xuan_warm">仿古暖宣纸</option>
+              <option value="xuan_white">洁白玉版宣</option>
+            </select>
+          </label>
+          <label class="inline-field">
+            <span>落款：</span>
+            <input type="text" id="mountSignInput" class="input-inline" placeholder="如：丙午岁末 书于北洋" />
+          </label>
+          <label class="inline-field">
+            <span>印章：</span>
+            <input type="text" id="mountSealInput" class="input-inline input-seal" maxlength="4" value="墨韵印" />
+          </label>
+        </div>
+        <button class="btn btn-primary btn-sm" id="btnDownloadMount">保存装裱效果图 PNG</button>
+      </div>
+
+      <div class="canvas-scroll">
+        <div id="workStage" class="work-stage"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== TAB 2: 碑帖名作 & 随便看看 ==================== -->
+  <main id="viewGallery" class="view scroll-view">
+    <div class="page-container">
+      <div class="hero-strip">
+        <div>
+          <h2>碑帖名作与历代名家馆</h2>
+          <p class="muted-text">收录 27 种五体开源名家字库与 32 篇经典法帖、古诗词、春联范本，点击即可大字临摹或导入二次换字。</p>
+        </div>
+        <button class="btn btn-primary" id="btnGalleryRandom">🎲 随便看看 · 随机一帖</button>
+      </div>
+
+      <section class="section-block">
+        <div class="section-head">
+          <h3>按五体名家浏览 <span class="count-pill" id="masterTotalCount">27</span></h3>
+          <div class="chip-bar" id="masterScriptFilter">
+            <button class="chip active" data-script="全部">全部五体</button>
+            <button class="chip" data-script="楷书">楷书</button>
+            <button class="chip" data-script="行书">行书 / 行楷</button>
+            <button class="chip" data-script="隶书">隶书</button>
+            <button class="chip" data-script="草书">草书</button>
+            <button class="chip" data-script="篆书">篆书</button>
+          </div>
+        </div>
+        <div class="masters-scroll" id="mastersGalleryGrid"></div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-head">
+          <h3>经典碑帖与名篇范本 <span class="count-pill" id="mwCount">0</span></h3>
+          <div class="gallery-filters">
+            <div class="chip-bar" id="mwCategoryFilter">
+              <button class="chip active" data-cat="全部">全部</button>
+              <button class="chip" data-cat="经典碑帖">经典碑帖</button>
+              <button class="chip" data-cat="古诗词文">古诗词文</button>
+              <button class="chip" data-cat="春联名联">春联名联</button>
+            </div>
+            <input type="search" id="mwSearchInput" class="search-input-sm" placeholder="搜作品名、名家、诗句…" />
+          </div>
+        </div>
+        <div class="masterworks-grid" id="masterworksGrid"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- ==================== TAB 3: 搜字字典（全局搜字/搜作品） ==================== -->
+  <main id="viewSearch" class="view scroll-view">
+    <div class="page-container">
+      <div class="search-hero">
+        <h2>全库搜字 · 跨名家同字对比字典</h2>
+        <p class="muted-text">支持简繁自动互通：输入单字或多字（如 <code>永</code>、<code>福</code>、<code>春风得意</code>）对比 27 种五体写法，也可搜名家或碑帖名。</p>
+        <div class="search-box-lg">
+          <input type="search" id="globalSearchInput" placeholder="输入汉字查写法，或输入名家/作品名（如：永、兰亭、赵孟頫、隶书）" />
+          <button class="btn btn-primary" id="btnGlobalSearch">搜索</button>
+        </div>
+        <div class="quick-words">
+          <span>试试搜：</span>
+          <button class="qword" data-q="永">永</button>
+          <button class="qword" data-q="福">福</button>
+          <button class="qword" data-q="春">春</button>
+          <button class="qword" data-q="龍">龍</button>
+          <button class="qword" data-q="惠风和畅">惠风和畅</button>
+          <button class="qword" data-q="赤壁">赤壁</button>
+          <button class="qword" data-q="春联">春联</button>
+        </div>
+      </div>
+
+      <div id="searchCharSelector" class="search-char-tabs hidden"></div>
+
+      <div id="searchFilterRow" class="section-head hidden">
+        <h3 id="searchResultHeading">对比结果</h3>
+        <div class="chip-bar" id="searchScriptChips">
+          <button class="chip active" data-script="全部">全部</button>
+          <button class="chip" data-script="楷书">楷书</button>
+          <button class="chip" data-script="行书">行书</button>
+          <button class="chip" data-script="隶书">隶书</button>
+          <button class="chip" data-script="草书">草书</button>
+          <button class="chip" data-script="篆书">篆书</button>
+        </div>
+      </div>
+
+      <div id="searchWorksSection" class="hidden" style="margin-bottom:24px;">
+        <h3 style="margin:0 0 12px; font-size:15px;">匹配的名家与经典作品</h3>
+        <div id="searchWorksGrid" class="masterworks-grid"></div>
+      </div>
+
+      <div id="searchGlyphResults" class="compare-grid"></div>
+    </div>
+  </main>
+
+  <!-- ==================== TAB 4: 平板专注临摹 & 拍照叠字对临 ==================== -->
+  <main id="viewPractice" class="view practice-view">
+    <div class="practice-bar">
+      <div class="practice-bar-left">
+        <select id="practiceWorkSelect" class="select-sm select-work" title="选择临摹作品"></select>
+        <div class="segmented" id="practiceModeToggle">
+          <button class="seg-btn active" data-pmode="single">单字大屏</button>
+          <button class="seg-btn" data-pmode="triple">3字连看</button>
+          <button class="seg-btn" data-pmode="strip">整篇对照</button>
+        </div>
+      </div>
+      <div class="practice-bar-right">
+        <select id="practiceGridSelect" class="select-sm" title="参考格线">
+          <option value="mi" selected>米字格</option>
+          <option value="tian">田字格</option>
+          <option value="jiu">九宫格</option>
+          <option value="hui">回宫格</option>
+          <option value="box">纯方框</option>
+          <option value="none">无格线</option>
+        </select>
+        <select id="practiceWeightSelect" class="select-sm" title="墨色粗细">
+          <option value="light">墨细</option>
+          <option value="normal" selected>标准</option>
+          <option value="bold">墨浓</option>
+        </select>
+        <button class="btn btn-secondary btn-sm" id="btnOverlayPhoto" title="拍一张自己写的字叠在原帖上对比结构">📷 叠字对临</button>
+        <input type="file" id="overlayPhotoInput" accept="image/*" capture="environment" hidden />
+        <button class="btn btn-secondary btn-sm" id="btnWakeLock" title="练字期间防止平板自动息屏">☀ 防息屏</button>
+        <button class="btn btn-secondary btn-sm" id="btnFullscreen" title="切换全屏">⛶ 全屏</button>
+      </div>
+    </div>
+
+    <!-- Photo overlay alignment controls (shown only when user uploaded a handwriting photo) -->
+    <div id="overlayBar" class="overlay-bar hidden">
+      <div class="overlay-sliders">
+        <span class="overlay-tag">🔴 红字为你的临作 · 黑字为原帖</span>
+        <label>透明 <input type="range" id="ovOpacity" min="15" max="100" value="72" /></label>
+        <label>缩放 <input type="range" id="ovScale" min="50" max="160" value="100" /></label>
+        <label>左右 <input type="range" id="ovX" min="-80" max="80" value="0" /></label>
+        <label>上下 <input type="range" id="ovY" min="-80" max="80" value="0" /></label>
+        <label>旋转 <input type="range" id="ovRot" min="-20" max="20" value="0" /></label>
+      </div>
+      <div class="overlay-btns">
+        <button class="btn btn-ghost btn-sm" id="btnResetOverlay">重置对齐</button>
+        <button class="btn btn-ghost btn-sm danger-text" id="btnClearOverlay">关闭叠字</button>
+      </div>
+    </div>
+
+    <div class="practice-stage" id="practiceStage"></div>
+
+    <div class="practice-dock" id="practiceDock">
+      <div class="dock-nav-row" id="practiceNavRow">
+        <button class="btn btn-secondary dock-step-btn" id="btnPracticePrev">‹ 上一字</button>
+        <div class="dock-center-info">
+          <span id="practicePosInfo" class="dock-pos">—</span>
+          <button class="btn btn-primary btn-sm" id="btnPracticeSwitchGlyph">换字形</button>
+        </div>
+        <button class="btn btn-secondary dock-step-btn" id="btnPracticeNext">下一字 ›</button>
+      </div>
+      <div class="practice-strip-pills" id="practicePills"></div>
+    </div>
+  </main>
+
+  <!-- ==================== TAB 5: A4 实寸打印 & 300 DPI PDF ==================== -->
+  <main id="viewPrint" class="view">
+    <aside class="print-controls">
+      <div class="control-group">
+        <div class="group-head">
+          <h3>选择要打印的作品</h3>
+          <div class="mini-actions">
+            <button class="link-btn" id="btnSelectAllWorks">全选</button>
+            <button class="link-btn" id="btnUnselectAllWorks">清空</button>
+          </div>
+        </div>
+        <div id="printWorkChecklist" class="checklist"></div>
+      </div>
+
+      <div class="control-group">
+        <h3>单字打印实寸（对照春联/作品纸尺寸）</h3>
+        <div class="preset-grid" id="sizePresets">
+          <button class="preset-btn" data-mm="64">
+            <span class="preset-size">6.4 cm</span>
+            <span class="preset-desc">每页12字 · 极省纸</span>
+          </button>
+          <button class="preset-btn active" data-mm="92">
+            <span class="preset-size">9.2 cm ★</span>
+            <span class="preset-desc">每页6字 · 1.05m春联</span>
+          </button>
+          <button class="preset-btn" data-mm="136">
+            <span class="preset-size">13.6 cm</span>
+            <span class="preset-desc">每页2字 · 1.38m大门联</span>
+          </button>
+        </div>
+        <div class="slider-row">
+          <label for="cellMmSlider">自定义格宽：<strong id="cellMmValue">9.2 cm</strong></label>
+          <input type="range" id="cellMmSlider" min="50" max="180" step="2" value="92" />
+        </div>
+        <div class="two-col">
+          <label class="field-sm">
+            <span>页边距 (mm)</span>
+            <input type="number" id="marginMmInput" min="4" max="20" step="1" value="7" />
+          </label>
+          <label class="field-sm">
+            <span>字格间距 (mm)</span>
+            <input type="number" id="gapMmInput" min="0" max="12" step="1" value="2" />
+          </label>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <h3>纸张利用与排版模式</h3>
+        <div class="radio-stack">
+          <label class="radio-card">
+            <input type="radio" name="pack_mode" value="per_work" checked />
+            <div>
+              <strong>按篇独立分页</strong>
+              <span>每副18字对联在9.2cm下刚好占满3张A4，0空格浪费</span>
+            </div>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="pack_mode" value="continuous" />
+            <div>
+              <strong>紧密连排（无空页）</strong>
+              <span>多篇首尾相连排满每一张 A4，最大化利用纸张</span>
+            </div>
+          </label>
+          <label class="radio-card">
+            <input type="radio" name="pack_mode" value="dedup" />
+            <div>
+              <strong>去重精练版（最省纸）</strong>
+              <span>自动合并选中同一字形的重复字，不同写法仍各自保留</span>
+            </div>
+          </label>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <h3>打印样式（临摹 / 描红字帖）</h3>
+        <div class="two-col">
+          <label class="field-sm">
+            <span>印墨模式</span>
+            <select id="printInkModeSelect">
+              <option value="black" selected>纯黑高清（对临）</option>
+              <option value="trace_gray">淡灰描红（30%灰）</option>
+              <option value="trace_red">朱砂描红（彩打）</option>
+            </select>
+          </label>
+          <label class="field-sm">
+            <span>辅助格线</span>
+            <select id="gridStyleSelect">
+              <option value="mi" selected>米字格</option>
+              <option value="tian">田字格</option>
+              <option value="jiu">九宫格</option>
+              <option value="hui">回宫格</option>
+              <option value="box">仅外框</option>
+              <option value="none">无格线</option>
+            </select>
+          </label>
+        </div>
+        <div class="two-col" style="margin-top:8px;">
+          <label class="field-sm">
+            <span>纸张方向</span>
+            <select id="orientationSelect">
+              <option value="auto" selected>自动最优</option>
+              <option value="portrait">竖向 A4</option>
+              <option value="landscape">横向 A4</option>
+            </select>
+          </label>
+          <label class="field-sm">
+            <span>墨色粗细</span>
+            <select id="printWeightSelect">
+              <option value="light">偏细（防洇墨）</option>
+              <option value="normal" selected>标准（清晰）</option>
+              <option value="bold">偏浓（饱满）</option>
+            </select>
+          </label>
+        </div>
+        <label class="inline-check" style="margin-top:10px;">
+          <input type="checkbox" id="showLabelsCheck" checked />
+          <span>字格左上角印微小字序标签（如 作1·上1 吉）</span>
+        </label>
+      </div>
+
+      <div class="summary-card">
+        <div class="summary-grid">
+          <div><span class="k">每页排布</span><strong id="sumGrid">—</strong></div>
+          <div><span class="k">共需 A4</span><strong id="sumPages">—</strong></div>
+          <div><span class="k">总印字数</span><strong id="sumChars">—</strong></div>
+          <div><span class="k">纸张利用率</span><strong id="sumUtil">—</strong></div>
+        </div>
+        <p class="print-hint">打印对话框选「实际大小 / 100% / 无缩放」，即可保证厘米数 1:1 精确。</p>
+      </div>
+
+      <div class="export-actions">
+        <button class="btn btn-primary btn-block" id="btnExportPdf">导出 300 DPI 高清 A4 PDF</button>
+        <button class="btn btn-secondary btn-block" id="btnDownloadCurrentPng">下载当前页 300 DPI PNG</button>
+      </div>
+    </aside>
+
+    <section class="print-preview-pane">
+      <div class="preview-toolbar">
+        <div class="pager">
+          <button class="btn btn-ghost btn-sm" id="btnPrevPage">← 上一页</button>
+          <span id="pageIndicator">第 1 / 1 页</span>
+          <button class="btn btn-ghost btn-sm" id="btnNextPage">下一页 →</button>
+        </div>
+        <div id="pageSubtitle" class="page-subtitle"></div>
+      </div>
+      <div class="a4-viewport">
+        <div class="a4-paper-frame">
+          <canvas id="a4PreviewCanvas"></canvas>
+          <div id="a4Loading" class="loading-overlay hidden">正在渲染高清黑白 A4 预览…</div>
+        </div>
+      </div>
+      <div class="page-thumbs" id="pageThumbs"></div>
+    </section>
+  </main>
+
+  <!-- ==================== TAB 6: 社团心愿单 & 共建广场 ==================== -->
+  <main id="viewWishlist" class="view scroll-view">
+    <div class="page-container">
+      <div class="hero-strip">
+        <div>
+          <h2>社团心愿单 · 开源共建广场</h2>
+          <p class="muted-text">想加哪位书法家、哪本碑帖，或者想要什么练字新功能？在这里许愿投票，咱们书法社团一起慢慢把工具越做越强！</p>
+        </div>
+        <button class="btn btn-primary" id="btnRefreshIssues">🔄 同步最新心愿</button>
+      </div>
+
+      <div class="wishlist-layout">
+        <!-- Left: Submit new wish -->
+        <section class="wish-form-card">
+          <h3>✨ 许下新心愿</h3>
+          <label class="form-field">
+            <span>心愿分类</span>
+            <select id="wishCategory">
+              <option value="碑帖字库">求加书法家 / 碑帖字库</option>
+              <option value="功能建议">新功能 / 界面优化建议</option>
+              <option value="单字纠错">单字繁简 / 切图纠错</option>
+              <option value="社团共建">我要贡献碑帖或代码</option>
+            </select>
+          </label>
+          <label class="form-field">
+            <span>心愿标题</span>
+            <input type="text" id="wishTitle" placeholder="例如：希望加上欧阳询《九成宫》或孙过庭《书谱》" />
+          </label>
+          <label class="form-field">
+            <span>详细说明（选填）</span>
+            <textarea id="wishDesc" rows="4" placeholder="可以写清想练哪本字帖、平时练字遇到什么痛点，或留下社团昵称～"></textarea>
+          </label>
+          <div class="wish-submit-stack">
+            <button class="btn btn-primary btn-block" id="btnSubmitGithubWish">🚀 提交到 GitHub 公开心愿墙（推荐）</button>
+            <button class="btn btn-secondary btn-block" id="btnSaveLocalWish">📋 无 GitHub？存本地并复制群接龙文本</button>
+          </div>
+          <p class="form-tip" style="margin-top:10px;">
+            有 GitHub 账号提交后会自动同步到右侧公开心愿墙，全社团都能点 👍 投票；没有账号也可以点下方按钮一键复制发到社团微信/QQ群，由社团维护同学统一收录。
+          </p>
+        </section>
+
+        <!-- Right: Roadmap + Live GitHub Issues + Local Wishes -->
+        <section class="wish-feed-col">
+          <div class="section-head" style="margin-bottom:12px;">
+            <h3>社团路线图与公开心愿 <span class="count-pill" id="wishTotalCount">0</span></h3>
+            <div class="chip-bar" id="wishFilterChips">
+              <button class="chip active" data-wf="all">全部</button>
+              <button class="chip" data-wf="collecting">待收集</button>
+              <button class="chip" data-wf="in_progress">制作中</button>
+              <button class="chip" data-wf="done">已上线</button>
+            </div>
+          </div>
+          <div id="wishFeedList" class="wish-feed-list"></div>
+
+          <div id="localWishesBlock" class="hidden" style="margin-top:24px;">
+            <div class="section-head" style="margin-bottom:10px;">
+              <h3>我的本地心愿记录</h3>
+              <button class="btn btn-secondary btn-sm" id="btnCopyAllLocalWishes">一键复制全部发社团群</button>
+            </div>
+            <div id="localWishesList" class="wish-feed-list"></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <!-- ==================== MODAL: 新建 / 编辑作品（先选书体名家再输入内容） ==================== -->
+  <div id="workModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="workModal"></div>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <h3 id="workModalTitle">新建集字作品</h3>
+        <button class="icon-close" data-close="workModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body-scroll">
+        <div class="wizard-step">
+          <div class="step-label">第 1 步 · 选择作品幅式</div>
+          <div class="format-radio-row" id="formatSelector">
+            <button class="format-pill active" data-fmt="couplet">对联（上联/下联/横批）</button>
+            <button class="format-pill" data-fmt="poem">诗词 / 竖幅 / 自由文本</button>
+          </div>
+        </div>
+
+        <div class="wizard-step">
+          <div class="step-label">第 2 步 · 想写哪位书法家的什么体？</div>
+          <div class="chip-bar" id="modalScriptFilter" style="margin-bottom:8px;">
+            <button class="chip active" data-script="全部">全部</button>
+            <button class="chip" data-script="楷书">楷书</button>
+            <button class="chip" data-script="行书">行书</button>
+            <button class="chip" data-script="隶书">隶书</button>
+            <button class="chip" data-script="草书">草书</button>
+            <button class="chip" data-script="篆书">篆书</button>
+          </div>
+          <div id="modalMasterGrid" class="master-picker-grid"></div>
+        </div>
+
+        <div class="wizard-step">
+          <div class="step-label-row">
+            <span class="step-label">第 3 步 · 输入或上传想写的内容</span>
+            <button class="link-btn" id="btnUploadTxt">📄 从 .txt 文件读取</button>
+            <input type="file" id="txtUploadInput" accept=".txt" hidden />
+          </div>
+          <label class="form-field">
+            <span>作品名称（可选）</span>
+            <input type="text" id="wInputTitle" placeholder="例如：羊年新春对联 · 吉羊送暖" />
+          </label>
+
+          <div id="coupletFieldsGroup">
+            <div class="two-col">
+              <label class="form-field">
+                <span>上联</span>
+                <input type="text" id="wInputUpper" placeholder="例如：吉羊送暖精神爽" />
+              </label>
+              <label class="form-field">
+                <span>下联</span>
+                <input type="text" id="wInputLower" placeholder="例如：瑞气盈门岁月长" />
+              </label>
+            </div>
+            <label class="form-field" style="margin-top:8px;">
+              <span>横批（可选）</span>
+              <input type="text" id="wInputBanner" placeholder="例如：喜气洋洋" />
+            </label>
+          </div>
+
+          <div id="poemFieldsGroup" class="hidden">
+            <label class="form-field">
+              <span>正文内容（每行一句，自动过滤标点）</span>
+              <textarea id="wInputText" rows="5" placeholder="例如：&#10;空山新雨后&#10;天气晚来秋&#10;明月松间照&#10;清泉石上流"></textarea>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span id="modalSelectedMasterSummary" class="muted-tag">已选：赵孟頫 · 三门记（楷书）</span>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-ghost" data-close="workModal">取消</button>
+          <button class="btn btn-primary" id="btnSaveWork">生成集字作品</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: 单字字形切换 ==================== -->
+  <div id="pickerModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="pickerModal"></div>
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <div class="picker-title-row">
+          <h3>切换「<span id="pickerCharLabel"></span>」字字形</h3>
+          <span id="pickerPosLabel" class="muted-tag"></span>
+        </div>
+        <button class="icon-close" data-close="pickerModal" aria-label="关闭">×</button>
+      </div>
+
+      <div class="picker-tabs" id="pickerTabs">
+        <button class="ptab active" data-group="primary">当前名家 <span class="badge" id="cntPrimary">0</span></button>
+        <button class="ptab" data-group="lineage">相近书脉 <span class="badge" id="cntLineage">0</span></button>
+        <button class="ptab" data-group="others">全部历代真迹 <span class="badge" id="cntOthers">0</span></button>
+        <button class="ptab" data-group="webfonts">五体开源字库 <span class="badge" id="cntWebfonts">0</span></button>
+        <button class="ptab" data-group="custom">传图 / 系统补齐 <span class="badge" id="cntCustom">0</span></button>
+      </div>
+
+      <div class="picker-body">
+        <div id="pickerUploadBox" class="upload-box hidden">
+          <div class="upload-box-inner" id="pasteDropZone" tabindex="0">
+            <div class="upload-title">自定义单字（电脑支持 <code>Ctrl+V</code> 直接粘贴，平板点此相册选图）</div>
+            <div class="upload-desc">自动去除纸底杂色、反白转黑字并平滑超分，保存到本机浏览器离线复用。</div>
+            <input type="file" id="customFileInput" accept="image/*" hidden />
+            <button class="btn btn-secondary btn-sm" id="btnPickFile">选择图片 / 相册上传…</button>
+          </div>
+        </div>
+        <div id="pickerGrid" class="variant-grid"></div>
+      </div>
+
+      <div class="modal-footer">
+        <label class="inline-check">
+          <input type="checkbox" id="applyAllSameChar" />
+          <span>同时替换当前作品里所有相同的「<span id="applyAllCharName"></span>」字</span>
+        </label>
+        <button class="btn btn-ghost" data-close="pickerModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: 一键换通篇书法家 ==================== -->
+  <div id="switchMasterModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="switchMasterModal"></div>
+    <div class="modal-card modal-md">
+      <div class="modal-header">
+        <h3>切换整篇作品的书法家与书体</h3>
+        <button class="icon-close" data-close="switchMasterModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body-scroll">
+        <p class="muted-text" style="margin:0 0 10px;">切换后将按新名家的真迹/字库重新自动集字（原有单字微调将被重置）。</p>
+        <div id="switchMasterGrid" class="master-picker-grid"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="switchMasterModal">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: 分享 / 跨设备同步 ==================== -->
+  <div id="shareModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="shareModal"></div>
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3>分享 / 同步到平板</h3>
+        <button class="icon-close" data-close="shareModal" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body-form">
+        <p class="muted-text" style="margin:0;">下方链接已打包当前作品文字与你挑好的每一个字形，发到微信/QQ在平板点开即可直接同步临摹！</p>
+        <textarea id="shareUrlBox" rows="4" readonly style="font-family:Consolas,monospace; font-size:12px;"></textarea>
+        <button class="btn btn-primary btn-block" id="btnCopyShareUrl">复制同步链接</button>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close="shareModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: 单字放大查看（搜字字典用） ==================== -->
+  <div id="zoomGlyphModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="zoomGlyphModal"></div>
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="zoomGlyphTitle">单字放大临摹</h3>
+        <button class="icon-close" data-close="zoomGlyphModal" aria-label="关闭">×</button>
+      </div>
+      <div class="zoom-modal-body">
+        <div class="zoom-canvas-box grid-overlay grid-mi">
+          <img id="zoomGlyphImg" alt="单字高清放大" />
+        </div>
+        <div id="zoomGlyphMeta" class="muted-text" style="text-align:center;"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary btn-sm" id="btnZoomDownload">保存单字高清图</button>
+        <button class="btn btn-ghost" data-close="zoomGlyphModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="./js/engine.js"></script>
+  <script src="./js/store.js"></script>
+  <script src="./js/app.js"></script>
+</body>
+</html>
