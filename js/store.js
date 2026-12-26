@@ -17,6 +17,7 @@ window.MoYunStore = (() => {
   const KEY_WISHES = "moyun_local_wishes_v1";
   const KEY_VOTES = "moyun_roadmap_votes_v1";
   const KEY_ISSUES_CACHE = "moyun_issues_cache_v1";
+  const KEY_COMPARE_MASTERS = "moyun_compare_masters_v1";
 
   const BUILTIN_VERSION = 2;
 
@@ -264,6 +265,19 @@ window.MoYunStore = (() => {
     else s.add(id);
     safeWrite(KEY_VOTES, [...s]);
     return s.has(id);
+  }
+
+  function loadCompareMasters() {
+    const arr = safeParse(KEY_COMPARE_MASTERS, null);
+    if (Array.isArray(arr) && arr.length === 3 && arr.every((x) => typeof x === "string" && x)) {
+      return arr;
+    }
+    // Default trio: 赵孟頫 (ds:0), 王羲之 (ds:9), 米芾 (ds:10)
+    return ["ds:0", "ds:9", "ds:10"];
+  }
+
+  function saveCompareMasters(ids) {
+    return safeWrite(KEY_COMPARE_MASTERS, ids);
   }
 
   function loadCachedLiveIssues(ttlMs = 15 * 60 * 1000) {
@@ -528,6 +542,8 @@ window.MoYunStore = (() => {
     toggleVote,
     loadCachedLiveIssues,
     saveCachedLiveIssues,
+    loadCompareMasters,
+    saveCompareMasters,
     encodeShareWork,
     tryDecodeShareHash,
     exportWorksBundle,

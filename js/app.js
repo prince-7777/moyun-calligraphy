@@ -31,8 +31,9 @@
     activeTab: "editor",
     activeWorkId: null,
     // Editor view
-    editorLayout: "traditional", // traditional | grid | mount
+    editorLayout: "traditional", // traditional | grid | compare | mount
     editorShowGrid: true,
+    compareMasters: ["ds:0", "ds:9", "ds:10"], // default trio: 赵孟頫 + 王羲之 + 米芾
     mountPaper: "red_gold",
     lastMountCanvas: null,
     mountToken: 0,
@@ -277,10 +278,17 @@
       }
     }
 
+    const cmpBtn = $("btnMobileToggleCompare");
+    if (cmpBtn) {
+      const isCmp = app.editorLayout === "compare";
+      cmpBtn.textContent = isCmp ? "✍ 集字" : "⚖ 三家";
+      cmpBtn.classList.toggle("btn-primary", isCmp);
+      cmpBtn.classList.toggle("btn-secondary", !isCmp);
+    }
+
     const mountBtn = $("btnMobileToggleMount");
     if (mountBtn) {
       const isMount = app.editorLayout === "mount";
-      mountBtn.textContent = isMount ? "✍ 集字" : "🖼 装裱";
       mountBtn.classList.toggle("btn-primary", isMount);
       mountBtn.classList.toggle("btn-secondary", !isMount);
     }
@@ -409,10 +417,185 @@
     return tile;
   }
 
+  function populateCompareMasterSelects() {
+    [0, 1, 2].forEach((idx) => {
+      const sel = $(`compareMaster${idx}`);
+      if (!sel) return;
+      sel.innerHTML = "";
+      E.state.masters.forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = `${m.name} · ${m.script}`;
+        if (m.id === app.compareMasters[idx]) opt.selected = true;
+        sel.appendChild(opt);
+      });
+    });
+  }
+
+  async function renderCompareTrioStage(work, slots, renderId) {
+    const stage = $("workStage");
+    stage.innerHTML = `<div class="empty-state">正在并行加载三位名家字库索引…</div>`;
+
+    // Preload all 3 comparison masters' shards in parallel
+    await Promise.all(
+      app.compareMasters.map((mid) => {
+        const m = E.getMasterById(mid);
+        if (m && m.sourceType === "authentic") {
+          return E.ensureMasterShard(m.styleIndex).catch(() => {});
+        }
+        return Promise.resolve();
+      })
+    );
+
+    if (renderId !== app.stageRenderId || app.editorLayout !== "compare" || getActiveWork()?.id !== work.id) {
+      return;
+    }
+
+    stage.innerHTML = "";
+    const gridCls = app.editorShowGrid ? "grid-overlay grid-mi" : "grid-overlay grid-box";
+    const groups = new Map();
+    slots.forEach((s) => {
+      const label = work.format === "couplet"
+        ? ({ upper: "上联", lower: "下联", banner: "横批" }[s.part] || s.partName)
+        : s.partName;
+      if (!groups.has(label)) groups.set(label, []);
+      groups.get(label).push(s);
+    });
+
+    const charOcc = {};
+    for (const [label, gSlots] of groups) {
+      const sec = document.createElement("div");
+      sec.className = "trio-section";
+      sec.innerHTML = `<div class="part-caption">${escapeHtml(label)}（点击任意名家字形即可直接选用，点 ↻ 换该家其他写法）</div>`;
+      const list = document.createElement("div");
+      list.className = "trio-list";
+
+      gSlots.forEach((slot) => {
+        const occ = charOcc[slot.char] || 0;
+        charOcc[slot.char] = occ + 1;
+
+        const rowCard = document.createElement("div");
+        rowCard.className = "trio-row-card";
+        const curDesc = E.describeGlyph(slot.gid);
+        rowCard.innerHTML = `
+          <div class="trio-row-head">
+            <div class="trio-row-title">
+              <span class="trio-char-badge">${escapeHtml(slot.char)}</span>
+              <span>${escapeHtml(slot.partName)}${slot.partPos}</span>
+              <span class="source-pill ${curDesc.cls}" data-role="cur-pill">当前：${escapeHtml(curDesc.label)}</span>
+            </div>
+            <button class="link-btn" data-act="more">更多字形…</button>
+          </div>
+          <div class="trio-cells"></div>
+        `;
+        rowCard.querySelector('[data-act="more"]').addEventListener("click", () => {
+          openPicker(slot.slotKey, slot.char, `${slot.partName}${slot.partPos}`, work);
+        });
+
+        const curPill = rowCard.querySelector('[data-role="cur-pill"]');
+        const cellsWrap = rowCard.querySelector(".trio-cells");
+        const cellRefs = [];
+
+        app.compareMasters.forEach((mid) => {
+          const master = E.getMasterById(mid);
+          const variants = E.getVariantsForMaster(slot.char, mid);
+          const cell = document.createElement("div");
+
+          if (!variants.length) {
+            cell.className = "trio-cell is-missing";
+            cell.innerHTML = `
+              <div class="trio-missing-box">未收录</div>
+              <div class="trio-cell-foot">
+                <span class="trio-master-lbl">${escapeHtml(master.name)}</span>
+              </div>
+            `;
+            cellsWrap.appendChild(cell);
+            return;
+          }
+
+          // Start on the exact currently selected variant if this master is active for this slot
+          let vIdx = variants.findIndex((v) => v.id === slot.gid);
+          const isInitiallySelected = vIdx >= 0;
+          if (vIdx < 0) vIdx = occ % variants.length;
+
+          cell.className = "trio-cell" + (isInitiallySelected ? " selected" : "");
+          cell.innerHTML = `
+            <span class="trio-check-tag">✓ 已选</span>
+            <div class="glyph-img-box ${gridCls}">
+              <img alt="${escapeHtml(slot.char)}" />
+            </div>
+            <div class="trio-cell-foot">
+              <span class="trio-master-lbl">${escapeHtml(master.name)}</span>
+              ${variants.length > 1 ? `<button class="trio-cycle-btn" title="换该名家另一版写法">↻ ${vIdx + 1}/${variants.length}</button>` : ""}
+            </div>
+          `;
+
+          const imgEl = cell.querySelector("img");
+          const cycleBtn = cell.querySelector(".trio-cycle-btn");
+
+          const bindVariantImg = () => {
+            const v = variants[vIdx];
+            bindAsyncGlyphImg(imgEl, v.id, 200, null, false, ({ fallback, fallbackLabel }) => {
+              if (renderId !== app.stageRenderId) return;
+              if (slot.gid === v.id) {
+                if (fallback) {
+                  app.stageRuntimeFallbacks.set(slot.slotKey, fallbackLabel || "兜底");
+                  updateCoverageBar(work, app.stageSlots);
+                } else if (app.stageRuntimeFallbacks.delete(slot.slotKey)) {
+                  updateCoverageBar(work, app.stageSlots);
+                }
+              }
+            });
+          };
+          bindVariantImg();
+
+          const selectThisCell = () => {
+            const chosen = variants[vIdx];
+            work.selections = work.selections || {};
+            work.selections[slot.slotKey] = chosen.id;
+            slot.gid = chosen.id;
+            S.markWorkUserOwned(work);
+            const savedOk = persistWorks();
+
+            // Update ONLY this row in-place — zero scroll jump, zero DOM flicker!
+            cellRefs.forEach((c) => c.classList.toggle("selected", c === cell));
+            const nd = E.describeGlyph(chosen.id);
+            curPill.className = `source-pill ${nd.cls}`;
+            curPill.textContent = `当前：${nd.label}`;
+            app.stageRuntimeFallbacks.delete(slot.slotKey);
+            updateCoverageBar(work, app.stageSlots);
+            if (savedOk) showToast(`「${slot.char}」已选：${master.name}`);
+          };
+
+          cell.addEventListener("click", selectThisCell);
+
+          if (cycleBtn) {
+            cycleBtn.addEventListener("click", (e) => {
+              e.stopPropagation();
+              vIdx = (vIdx + 1) % variants.length;
+              cycleBtn.textContent = `↻ ${vIdx + 1}/${variants.length}`;
+              bindVariantImg();
+              selectThisCell();
+            });
+          }
+
+          cellRefs.push(cell);
+          cellsWrap.appendChild(cell);
+        });
+
+        list.appendChild(rowCard);
+      });
+
+      sec.appendChild(list);
+      stage.appendChild(sec);
+    }
+  }
+
   async function renderWorkStage() {
     const w = getActiveWork();
     const stage = $("workStage");
     $("mountToolbar").classList.toggle("hidden", app.editorLayout !== "mount");
+    $("compareToolbar").classList.toggle("hidden", app.editorLayout !== "compare");
     $("editorGridWrap").classList.toggle("hidden", app.editorLayout === "mount");
     syncMobileBarAndSheet();
 
@@ -446,6 +629,11 @@
 
     if (app.editorLayout === "mount") {
       renderMountPreview(w, slots);
+      return;
+    }
+
+    if (app.editorLayout === "compare") {
+      renderCompareTrioStage(w, slots, renderId);
       return;
     }
 
@@ -2175,6 +2363,22 @@
       triggerSaveMountImage();
     });
 
+    // 3-master side-by-side comparison controls
+    [0, 1, 2].forEach((idx) => {
+      $(`compareMaster${idx}`)?.addEventListener("change", (e) => {
+        app.compareMasters[idx] = e.target.value;
+        S.saveCompareMasters(app.compareMasters);
+        if (app.editorLayout === "compare") renderWorkStage();
+      });
+    });
+    $("btnResetCompareTrio")?.addEventListener("click", () => {
+      app.compareMasters = ["ds:0", "ds:9", "ds:10"];
+      S.saveCompareMasters(app.compareMasters);
+      populateCompareMasterSelects();
+      if (app.editorLayout === "compare") renderWorkStage();
+      showToast("已恢复默认三家对照：赵孟頫 · 王羲之 · 米芾");
+    });
+
     // Mobile 1-line bar & Bottom Sheet actions
     $("mobileWorkSelect").addEventListener("change", (e) => {
       const w = app.works.find((x) => x.id === e.target.value);
@@ -2186,6 +2390,9 @@
       renderWorkStage();
     });
     $("btnMobileNewWork").addEventListener("click", () => openWorkModal(null));
+    $("btnMobileToggleCompare").addEventListener("click", () => {
+      setEditorLayout(app.editorLayout === "compare" ? "traditional" : "compare");
+    });
     $("btnMobileToggleMount").addEventListener("click", () => {
       setEditorLayout(app.editorLayout === "mount" ? "traditional" : "mount");
     });
@@ -2635,6 +2842,8 @@
       app.works = S.loadWorks();
       app.customMap = S.loadCustomGlyphs();
       app.printSettings = S.loadPrintSettings(app.works);
+      app.compareMasters = S.loadCompareMasters();
+      populateCompareMasterSelects();
 
       const shared = S.tryDecodeShareHash();
       if (shared) {

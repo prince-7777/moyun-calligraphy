@@ -456,6 +456,169 @@ code {
   gap: 10px;
 }
 .mount-controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+/* Side-by-side 3-master instant comparison toolbar & cards */
+.compare-toolbar {
+  background: #fdf9f2;
+  border-bottom: 1px solid var(--border);
+  padding: 8px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.compare-select-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+.compare-bar-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--seal);
+  white-space: nowrap;
+}
+.compare-selects {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(110px, 165px));
+  gap: 6px;
+  flex: 1;
+}
+.compare-select {
+  width: 100%;
+  min-width: 0;
+  font-weight: 600;
+}
+.trio-section { margin-bottom: 20px; }
+.trio-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 12px;
+}
+.trio-row-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px;
+  box-shadow: var(--shadow-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.trio-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.trio-row-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 700;
+}
+.trio-row-title .source-pill { max-width: 150px; }
+.trio-char-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--paper-deep);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 700;
+}
+.trio-cells {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.trio-cell {
+  border: 1.5px solid var(--border);
+  border-radius: 9px;
+  padding: 6px;
+  background: var(--surface);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  position: relative;
+  transition: all 0.12s;
+}
+.trio-cell:hover { border-color: var(--seal); transform: translateY(-1px); }
+.trio-cell.selected {
+  border-color: var(--seal);
+  background: var(--seal-soft);
+  box-shadow: 0 0 0 2px rgba(184, 59, 42, 0.18);
+}
+.trio-cell.is-missing {
+  cursor: default;
+  background: var(--paper);
+  border-style: dashed;
+  opacity: 0.72;
+}
+.trio-cell.is-missing:hover { border-color: var(--border); transform: none; }
+.trio-check-tag {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 3;
+  background: var(--seal);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 99px;
+  display: none;
+}
+.trio-cell.selected .trio-check-tag { display: inline-block; }
+.trio-missing-box {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--ink-muted);
+  border-radius: 5px;
+  border: 1px dashed var(--border-strong);
+  background: #faf7f0;
+}
+.trio-cell-foot {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+.trio-cell.selected .trio-cell-foot { color: var(--seal); font-weight: 700; }
+.trio-master-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trio-cycle-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink-muted);
+  border-radius: 4px;
+  padding: 1px 4px;
+  font-size: 10px;
+  cursor: pointer;
+  flex-shrink: 0;
+  line-height: 1.3;
+}
+.trio-cycle-btn:hover { border-color: var(--seal); color: var(--seal); background: var(--seal-soft); }
 .inline-field { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--ink-muted); }
 .input-inline {
   height: 30px;
@@ -1132,6 +1295,11 @@ code {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
 }
+.segmented-4 {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+}
 .sheet-btn-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1469,6 +1637,15 @@ code {
   #viewEditor #mountToolbar {
     display: none !important;
   }
+  .compare-toolbar { padding: 6px 10px; gap: 6px; }
+  .compare-bar-title { display: none; }
+  .compare-selects { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+  .compare-select { font-size: 11.5px; height: 30px; padding: 0 4px; }
+  #btnResetCompareTrio { display: none; }
+  .trio-list { grid-template-columns: 1fr; gap: 10px; }
+  .trio-row-card { padding: 8px; }
+  .trio-cells { gap: 6px; }
+  .trio-cell { padding: 4px; }
   .canvas-scroll {
     padding: 12px 10px 28px;
   }

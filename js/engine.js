@@ -27,7 +27,7 @@ window.MoYunEngine = (() => {
     "https://fonts.googleapis.com/css2?family=",
   ];
 
-  const MAX_CONCURRENT_CDN = 6;
+  const MAX_CONCURRENT_CDN = 8;
   const MAX_RAW_CACHE = 450;
   const MAX_ENHANCED_CACHE = 800;
 
@@ -266,6 +266,29 @@ window.MoYunEngine = (() => {
       }
     }
     return out;
+  }
+
+  function getVariantsForMaster(ch, masterId) {
+    const m = getMasterById(masterId);
+    if (!m) return [];
+    if (m.sourceType === "authentic") {
+      return lookupFilesFromLoadedShards(ch, m.styleIndex);
+    }
+    if (m.sourceType === "webfont") {
+      const rch = m.preferTrad ? toTrad(ch) : toSimp(ch);
+      return [
+        {
+          id: `${m.id}|${rch}`,
+          kind: "wf",
+          masterId: m.id,
+          label: m.label,
+          shortLabel: m.name,
+          script: m.script,
+          char: rch,
+        },
+      ];
+    }
+    return [];
   }
 
   function getAllVariantsForChar(ch, primaryMasterId = "ds:0", customList = []) {
@@ -1476,6 +1499,7 @@ window.MoYunEngine = (() => {
     lookupKeys,
     getHomographTip,
     getMasterById,
+    getVariantsForMaster,
     getAllVariantsForChar,
     pickDefaultGlyph,
     computeWorkCoverage,
