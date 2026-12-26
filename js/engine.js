@@ -269,6 +269,13 @@ window.MoYunEngine = (() => {
   }
 
   function getVariantsForMaster(ch, masterId) {
+    if (/^[A-Za-z]$/.test(ch)) {
+      return [
+        { id: `sys:latin_serif|${ch}`, kind: "sys", masterId, label: "古典衬线字母", shortLabel: "衬线字母", char: ch },
+        { id: `sys:latin_italic|${ch}`, kind: "sys", masterId, label: "花体斜体字母", shortLabel: "斜体字母", char: ch },
+        { id: `sys:latin_brush|${ch}`, kind: "sys", masterId, label: "手写英文花体", shortLabel: "手写字母", char: ch },
+      ];
+    }
     const m = getMasterById(masterId);
     if (!m) return [];
     if (m.sourceType === "authentic") {
@@ -298,6 +305,24 @@ window.MoYunEngine = (() => {
     const otherAuthentic = [];
     const webfontList = [];
     const sysFallbackList = [];
+
+    if (/^[A-Za-z]$/.test(ch)) {
+      const customs = (customList || []).filter((x) => x.char === ch);
+      return {
+        char: ch,
+        primaryMaster: primary,
+        primary: [
+          { id: `sys:latin_serif|${ch}`, kind: "sys", label: "古典衬线字母（粗体）", shortLabel: "衬线字母", char: ch },
+          { id: `sys:latin_italic|${ch}`, kind: "sys", label: "花体斜体字母", shortLabel: "斜体字母", char: ch },
+          { id: `sys:latin_brush|${ch}`, kind: "sys", label: "手写英文花体", shortLabel: "手写字母", char: ch },
+        ],
+        lineage: [],
+        others: [],
+        webfonts: [],
+        custom: customs,
+        system: [],
+      };
+    }
 
     if (primary.sourceType === "authentic") {
       primaryList.push(...lookupFilesFromLoadedShards(ch, primary.styleIndex));
@@ -401,6 +426,8 @@ window.MoYunEngine = (() => {
       const gid = s.gid || "";
       if (gid.startsWith("custom:")) {
         customCount++;
+      } else if (gid.startsWith("sys:latin_")) {
+        primaryCount++;
       } else if (gid.startsWith("sys:")) {
         fallbackCount++;
       } else if (gid.startsWith("wf:")) {
@@ -434,6 +461,11 @@ window.MoYunEngine = (() => {
   function describeGlyph(gid) {
     if (!gid) return { cls: "font", label: "未选", fullLabel: "未选" };
     if (gid.startsWith("custom:")) return { cls: "custom", label: "自定义", fullLabel: "自定义传图" };
+    if (gid.startsWith("sys:latin_")) {
+      const style = gid.split("|")[0];
+      const lbl = style === "sys:latin_brush" ? "手写字母" : style === "sys:latin_italic" ? "斜体字母" : "衬线字母";
+      return { cls: "wf", label: lbl, fullLabel: `英文字母 · ${lbl}` };
+    }
     if (gid.startsWith("sys:")) return { cls: "font", label: "系统补齐", fullLabel: "系统楷体补齐" };
     if (gid.startsWith("wf:")) {
       const mid = gid.split("|")[0];
@@ -923,8 +955,10 @@ window.MoYunEngine = (() => {
     ctx.fillRect(0, 0, targetSize, targetSize);
 
     const fontPx = Math.round(targetSize * 0.76);
+    const isItalic = fontCss.startsWith("italic ");
+    const cleanCss = isItalic ? fontCss.slice(7) : fontCss;
     const fw = weight === "bold" ? "700" : "400";
-    ctx.font = `${fw} ${fontPx}px ${fontCss}`;
+    ctx.font = `${isItalic ? "italic " : ""}${fw} ${fontPx}px ${cleanCss}`;
     ctx.fillStyle = "#000000";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
@@ -1062,6 +1096,18 @@ window.MoYunEngine = (() => {
       }
     }
 
+    if (gid.startsWith("sys:latin_")) {
+      const [kind, ch] = gid.split("|");
+      const fontCss =
+        kind === "sys:latin_brush"
+          ? '"Segoe Script","Brush Script MT","Snell Roundhand","Apple Chancery",cursive'
+          : kind === "sys:latin_italic"
+          ? 'italic "Georgia","Times New Roman","Palatino Linotype",serif'
+          : '"Georgia","Times New Roman","Palatino Linotype",serif';
+      const wMode = kind === "sys:latin_brush" ? weight : "bold";
+      return renderFontToCanvas(fontCss, ch, targetSize, wMode) || renderFontToCanvas("serif", ch, targetSize, "bold");
+    }
+
     if (gid.startsWith("sys:")) {
       const [, ch] = gid.split("|");
       return (
@@ -1113,8 +1159,8 @@ window.MoYunEngine = (() => {
       let pos = 0;
       for (let i = 0; i < arr.length; i++) {
         const ch = arr[i];
-        // Keep only Han ideographs (including CJK Ext-A/B/C surrogate pairs); strip punctuation, ASCII digits, emojis
-        if (!/\p{Script=Han}/u.test(ch)) continue;
+        // Keep Han ideographs (incl. CJK Ext-A/B/C surrogate pairs) and ASCII letters (A-Z / a-z); strip punctuation, digits, emojis
+        if (!/[\p{Script=Han}A-Za-z]/u.test(ch)) continue;
         pos++;
         const occ = charCounts[ch] || 0;
         charCounts[ch] = occ + 1;
