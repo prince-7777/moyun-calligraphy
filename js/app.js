@@ -170,14 +170,14 @@
         )
       : null;
 
-  function loadGlyphIntoImg(imgEl, gid, size, weight, token, onResult = null) {
+  function loadGlyphIntoImg(imgEl, gid, size, weight, token, onResult = null, highPriority = false) {
     const box = imgEl.parentElement;
-    E.renderGlyphDataUrl(gid, size, weight, app.customMap, showToast)
+    E.renderGlyphDataUrl(gid, size, weight, app.customMap, showToast, highPriority)
       .then(({ url, fallback, fallbackLabel }) => {
         if (imgEl.dataset.token !== token) return;
         imgEl.src = url;
-        box?.classList.remove("is-loading");
-        const tile = imgEl.closest(".glyph-tile, .compare-card");
+        box?.classList.remove("is-loading", "is-switching");
+        const tile = imgEl.closest(".glyph-tile, .compare-card, .trio-cell");
         if (fallback) {
           imgEl.dataset.fallback = "1";
           tile?.classList.add("is-fallback");
@@ -188,29 +188,37 @@
           }
         } else {
           delete imgEl.dataset.fallback;
+          tile?.classList.remove("is-fallback");
         }
         if (onResult) onResult({ fallback, fallbackLabel });
       })
       .catch(() => {
-        if (imgEl.dataset.token === token) box?.classList.remove("is-loading");
+        if (imgEl.dataset.token === token) box?.classList.remove("is-loading", "is-switching");
       });
   }
 
-  function bindAsyncGlyphImg(imgEl, gid, size = 220, weight = null, eager = false, onResult = null) {
+  function bindAsyncGlyphImg(imgEl, gid, size = 220, weight = null, eager = false, onResult = null, highPriority = false) {
     const w = weight || currentInkWeight();
     const token = `${gid}|${size}|${w}|${Math.random()}`;
     imgEl.dataset.token = token;
+    // Always unobserve first so re-observing an already-observed img NEVER silently no-ops!
+    if (lazyObserver) {
+      lazyObserver.unobserve(imgEl);
+      lazyTasks.delete(imgEl);
+    }
     const box = imgEl.parentElement;
-    box?.classList.add("is-loading");
+    const hasPrev = Boolean(imgEl.getAttribute("src"));
+    box?.classList.remove("is-loading", "is-switching");
+    box?.classList.add(hasPrev ? "is-switching" : "is-loading");
 
     if (eager || !lazyObserver) {
-      loadGlyphIntoImg(imgEl, gid, size, w, token, onResult);
+      loadGlyphIntoImg(imgEl, gid, size, w, token, onResult, highPriority);
       return;
     }
 
     lazyTasks.set(imgEl, () => {
       if (imgEl.dataset.token === token) {
-        loadGlyphIntoImg(imgEl, gid, size, w, token, onResult);
+        loadGlyphIntoImg(imgEl, gid, size, w, token, onResult, highPriority);
       }
     });
     lazyObserver.observe(imgEl);
@@ -495,10 +503,57 @@
         const curPill = rowCard.querySelector('[data-role="cur-pill"]');
         const cellsWrap = rowCard.querySelector(".trio-cells");
         const cellRefs = [];
+        const isLatin = /^[A-Za-z]$/.test(slot.char);
 
-        app.compareMasters.forEach((mid) => {
+        // Check whether current slot.gid belongs to any of the 3 comparison columns
+        let matchedAnyColumn = false;
+        const colEntries = app.compareMasters.map((mid, colIdx) => {
           const master = E.getMasterById(mid);
+          if (isLatin) {
+            const latinAll = E.getVariantsForMaster(slot.char, mid);
+            const single = latinAll[colIdx] || latinAll[0];
+            const variants = single ? [single] : [];
+            if (single && single.id === slot.gid) matchedAnyColumn = true;
+            return { master, variants, colLabel: single ? single.shortLabel : master.name };
+          }
           const variants = E.getVariantsForMaster(slot.char, mid);
+          if (variants.some((v) => v.id === slot.gid)) matchedAnyColumn = true;
+          return { master, variants, colLabel: master.name };
+        });
+
+        // If user switched this character via 「更多字形…」 to a 4th master / WebFont / custom upload,
+        // display an explicit 4th highlighted card right inside this row so the chosen glyph is ALWAYS visible!
+        let extraCell = null;
+        if (!matchedAnyColumn && slot.gid) {
+          cellsWrap.classList.add("has-extra");
+          extraCell = document.createElement("div");
+          extraCell.className = "trio-cell is-extra-picked selected";
+          extraCell.innerHTML = `
+            <span class="trio-check-tag">✓ 已选</span>
+            <div class="glyph-img-box ${gridCls}">
+              <img alt="${escapeHtml(slot.char)}" />
+            </div>
+            <div class="trio-cell-foot">
+              <span class="trio-master-lbl">${escapeHtml(curDesc.label)}</span>
+            </div>
+          `;
+          bindAsyncGlyphImg(extraCell.querySelector("img"), slot.gid, 200, null, true, ({ fallback, fallbackLabel }) => {
+            if (renderId !== app.stageRenderId) return;
+            if (fallback) {
+              app.stageRuntimeFallbacks.set(slot.slotKey, fallbackLabel || "兜底");
+              updateCoverageBar(work, app.stageSlots);
+            } else if (app.stageRuntimeFallbacks.delete(slot.slotKey)) {
+              updateCoverageBar(work, app.stageSlots);
+            }
+          }, true);
+          extraCell.addEventListener("click", () => {
+            openPicker(slot.slotKey, slot.char, `${slot.partName}${slot.partPos}`, work);
+          });
+          cellRefs.push(extraCell);
+          cellsWrap.appendChild(extraCell);
+        }
+
+        colEntries.forEach(({ master, variants, colLabel }) => {
           const cell = document.createElement("div");
 
           if (!variants.length) {
@@ -506,7 +561,7 @@
             cell.innerHTML = `
               <div class="trio-missing-box">未收录</div>
               <div class="trio-cell-foot">
-                <span class="trio-master-lbl">${escapeHtml(master.name)}</span>
+                <span class="trio-master-lbl">${escapeHtml(colLabel)}</span>
               </div>
             `;
             cellsWrap.appendChild(cell);
@@ -525,7 +580,7 @@
               <img alt="${escapeHtml(slot.char)}" />
             </div>
             <div class="trio-cell-foot">
-              <span class="trio-master-lbl">${escapeHtml(master.name)}</span>
+              <span class="trio-master-lbl">${escapeHtml(colLabel)}</span>
               ${variants.length > 1 ? `<button class="trio-cycle-btn" title="换该名家另一版写法">↻ ${vIdx + 1}/${variants.length}</button>` : ""}
             </div>
           `;
@@ -533,9 +588,9 @@
           const imgEl = cell.querySelector("img");
           const cycleBtn = cell.querySelector(".trio-cycle-btn");
 
-          const bindVariantImg = () => {
+          const bindVariantImg = (urgent = false) => {
             const v = variants[vIdx];
-            bindAsyncGlyphImg(imgEl, v.id, 200, null, false, ({ fallback, fallbackLabel }) => {
+            bindAsyncGlyphImg(imgEl, v.id, 200, null, urgent, ({ fallback, fallbackLabel }) => {
               if (renderId !== app.stageRenderId) return;
               if (slot.gid === v.id) {
                 if (fallback) {
@@ -545,11 +600,11 @@
                   updateCoverageBar(work, app.stageSlots);
                 }
               }
-            });
+            }, urgent);
           };
-          bindVariantImg();
+          bindVariantImg(false);
 
-          const selectThisCell = () => {
+          const selectThisCell = (urgentReload = false) => {
             const chosen = variants[vIdx];
             work.selections = work.selections || {};
             work.selections[slot.slotKey] = chosen.id;
@@ -558,24 +613,33 @@
             const savedOk = persistWorks();
 
             // Update ONLY this row in-place — zero scroll jump, zero DOM flicker!
+            if (extraCell) {
+              extraCell.remove();
+              extraCell = null;
+              cellsWrap.classList.remove("has-extra");
+            }
             cellRefs.forEach((c) => c.classList.toggle("selected", c === cell));
             const nd = E.describeGlyph(chosen.id);
             curPill.className = `source-pill ${nd.cls}`;
             curPill.textContent = `当前：${nd.label}`;
             app.stageRuntimeFallbacks.delete(slot.slotKey);
             updateCoverageBar(work, app.stageSlots);
-            if (savedOk) showToast(`「${slot.char}」已选：${master.name}`);
+
+            // Immediately load/promote image in high-priority lane if switching variant or not yet shown
+            if (urgentReload || !imgEl.getAttribute("src") || imgEl.dataset.fallback === "1") {
+              bindVariantImg(true);
+            }
+            if (savedOk) showToast(`「${slot.char}」已选：${colLabel}`);
           };
 
-          cell.addEventListener("click", selectThisCell);
+          cell.addEventListener("click", () => selectThisCell(false));
 
           if (cycleBtn) {
             cycleBtn.addEventListener("click", (e) => {
               e.stopPropagation();
               vIdx = (vIdx + 1) % variants.length;
               cycleBtn.textContent = `↻ ${vIdx + 1}/${variants.length}`;
-              bindVariantImg();
-              selectThisCell();
+              selectThisCell(true);
             });
           }
 
@@ -633,7 +697,7 @@
     }
 
     if (app.editorLayout === "compare") {
-      renderCompareTrioStage(w, slots, renderId);
+      await renderCompareTrioStage(w, slots, renderId);
       return;
     }
 
@@ -2103,7 +2167,7 @@
         <img alt="${escapeHtml(it.label)}" />
         <div class="variant-label">${escapeHtml(it.label)}${items.length > 1 && app.pickerTab === "primary" ? ` #${i + 1}` : ""}</div>
       `;
-      bindAsyncGlyphImg(card.querySelector("img"), it.id, 190);
+      bindAsyncGlyphImg(card.querySelector("img"), it.id, 190, null, i < 16, null, true);
       card.addEventListener("click", () => applyGlyphSelection(it.id));
       grid.appendChild(card);
     });
@@ -2123,18 +2187,33 @@
       w.selections[app.pickerSlotKey] = gid;
     }
 
+    const canvasScrollEl = document.querySelector(".canvas-scroll");
+    const viewEditorEl = $("viewEditor");
+    const savedCanvasTop = canvasScrollEl ? canvasScrollEl.scrollTop : 0;
+    const savedEditorTop = viewEditorEl ? viewEditorEl.scrollTop : 0;
+    const restoreScroll = () => {
+      if (canvasScrollEl) canvasScrollEl.scrollTop = savedCanvasTop;
+      if (viewEditorEl) viewEditorEl.scrollTop = savedEditorTop;
+    };
+
     if (app.works.some((x) => x.id === w.id)) {
       S.markWorkUserOwned(w);
       const savedOk = persistWorks();
       closeModal("pickerModal");
-      if (app.activeTab === "editor") renderWorkStage();
-      else if (app.activeTab === "practice") renderPracticeView();
+      if (app.activeTab === "editor") {
+        renderWorkStage().then(restoreScroll);
+      } else if (app.activeTab === "practice") {
+        renderPracticeView();
+      }
       if (savedOk) showToast(`已切换「${app.pickerChar}」字字形`);
       return;
     }
     closeModal("pickerModal");
-    if (app.activeTab === "editor") renderWorkStage();
-    else if (app.activeTab === "practice") renderPracticeView();
+    if (app.activeTab === "editor") {
+      renderWorkStage().then(restoreScroll);
+    } else if (app.activeTab === "practice") {
+      renderPracticeView();
+    }
     showToast(`已切换「${app.pickerChar}」字字形`);
   }
 

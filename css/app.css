@@ -125,6 +125,16 @@ a { text-decoration: none; color: inherit; }
 .practice-card-box.is-loading img {
   opacity: 0;
 }
+.glyph-img-box.is-switching,
+.compare-card-img.is-switching,
+.practice-card-box.is-switching {
+  animation: ricePulse 1.1s ease-in-out infinite;
+}
+.glyph-img-box.is-switching img,
+.compare-card-img.is-switching img,
+.practice-card-box.is-switching img {
+  opacity: 0.35;
+}
 .glyph-img-box img,
 .compare-card-img img,
 .practice-card-box img {
@@ -539,6 +549,20 @@ code {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
+}
+.trio-cells.has-extra {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.trio-cells.has-extra .trio-cell {
+  padding: 5px;
+}
+.trio-cells.has-extra .trio-cell-foot {
+  font-size: 10.5px;
+}
+.trio-cell.is-extra-picked {
+  border-style: solid;
+  background: var(--seal-soft);
 }
 .trio-cell {
   border: 1.5px solid var(--border);
@@ -1645,6 +1669,7 @@ code {
   .trio-list { grid-template-columns: 1fr; gap: 10px; }
   .trio-row-card { padding: 8px; }
   .trio-cells { gap: 6px; }
+  .trio-cells.has-extra { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .trio-cell { padding: 4px; }
   .canvas-scroll {
     padding: 12px 10px 28px;

@@ -602,8 +602,20 @@ window.MoYunEngine = (() => {
     return true;
   }
 
-  // ==================== Bounded Concurrency CDN Queue + Abortable Timeout ====================
-  function enqueueCdnTask(fn) {
+  // ==================== Bounded Concurrency CDN Queue (with High-Priority Fast Lane) ====================
+  const MAX_PRIORITY_BURST = 2;
+
+  function drainCdnQueue() {
+    while (cdnQueue.length > 0) {
+      const next = cdnQueue[0];
+      const limit = next.highPriority ? MAX_CONCURRENT_CDN + MAX_PRIORITY_BURST : MAX_CONCURRENT_CDN;
+      if (activeCdnJobs >= limit) break;
+      cdnQueue.shift();
+      next.run();
+    }
+  }
+
+  function enqueueCdnTask(fn, highPriority = false) {
     return new Promise((resolve, reject) => {
       const run = () => {
         activeCdnJobs++;
@@ -611,14 +623,20 @@ window.MoYunEngine = (() => {
           .then(resolve, reject)
           .finally(() => {
             activeCdnJobs--;
-            if (cdnQueue.length > 0) {
-              const next = cdnQueue.shift();
-              next();
-            }
+            drainCdnQueue();
           });
       };
-      if (activeCdnJobs < MAX_CONCURRENT_CDN) run();
-      else cdnQueue.push(run);
+      const limit = highPriority ? MAX_CONCURRENT_CDN + MAX_PRIORITY_BURST : MAX_CONCURRENT_CDN;
+      if (activeCdnJobs < limit) {
+        run();
+      } else if (highPriority) {
+        // Jump ahead of all queued background tiles so user-clicked glyphs load immediately
+        const idx = cdnQueue.findIndex((item) => !item.highPriority);
+        if (idx < 0) cdnQueue.push({ run, highPriority: true });
+        else cdnQueue.splice(idx, 0, { run, highPriority: true });
+      } else {
+        cdnQueue.push({ run, highPriority: false });
+      }
     });
   }
 
@@ -648,7 +666,7 @@ window.MoYunEngine = (() => {
     });
   }
 
-  function loadAuthenticImage(styleIdx, idxChar, encodedFile) {
+  function loadAuthenticImage(styleIdx, idxChar, encodedFile, highPriority = false) {
     const styleName = state.styles[Number(styleIdx)];
     const fn = decodeFileName(encodedFile);
     const relPath = `${encodeURIComponent(styleName)}/${encodeURIComponent(idxChar)}/${encodeURIComponent(fn)}`;
@@ -673,7 +691,7 @@ window.MoYunEngine = (() => {
         }
       }
       throw lastErr || new Error("CDN load failed");
-    }).finally(() => {
+    }, highPriority).finally(() => {
       state.rawImgInFlight.delete(relPath);
     });
 
@@ -1010,7 +1028,7 @@ window.MoYunEngine = (() => {
     return finC;
   }
 
-  async function renderGlyphToCanvas(gid, targetSize = 200, weight = "normal", customStoreMap = {}, onNotify = null) {
+  async function renderGlyphToCanvas(gid, targetSize = 200, weight = "normal", customStoreMap = {}, onNotify = null, highPriority = false) {
     if (!gid) {
       return renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', "字", targetSize, weight);
     }
@@ -1018,7 +1036,7 @@ window.MoYunEngine = (() => {
     if (gid.startsWith("ds:")) {
       const [sid, idxChar, code] = gid.slice(3).split("|");
       try {
-        const img = await loadAuthenticImage(sid, idxChar, code);
+        const img = await loadAuthenticImage(sid, idxChar, code, highPriority);
         return enhanceImageToCanvas(img, targetSize, weight, false);
       } catch (_) {
         const fb = renderFontToCanvas('"KaiTi","STKaiti","Kaiti SC",serif', idxChar || "字", targetSize, weight);
@@ -1119,7 +1137,7 @@ window.MoYunEngine = (() => {
     return renderFontToCanvas('"KaiTi","STKaiti",serif', gid.slice(0, 1) || "字", targetSize, weight);
   }
 
-  function renderGlyphDataUrl(gid, size = 200, weight = "normal", customStoreMap = {}, onNotify = null) {
+  function renderGlyphDataUrl(gid, size = 200, weight = "normal", customStoreMap = {}, onNotify = null, highPriority = false) {
     const key = `${gid}|${size}|${weight}`;
     if (!gid.startsWith("custom:")) {
       const hit = lruGet(state.enhancedCache, key);
@@ -1128,7 +1146,7 @@ window.MoYunEngine = (() => {
     }
 
     const p = (async () => {
-      const canvas = await renderGlyphToCanvas(gid, size, weight, customStoreMap, onNotify);
+      const canvas = await renderGlyphToCanvas(gid, size, weight, customStoreMap, onNotify, highPriority);
       const isFallback = Boolean(canvas?._isFallback);
       const fallbackLabel = canvas?._fallbackLabel || "";
       const url = canvas.toDataURL("image/png");
